@@ -103,11 +103,25 @@ class PackageTests(unittest.TestCase):
             controller.chmod(0o755)
             script = root / "lifecycle"
             original = (ROOT / "package/scripts/start-stop-status").read_text()
-            script.write_text(original.replace("/usr/syno/bin/synosystemctl", str(controller)).replace("/bin/systemctl", str(controller)))
+            script.write_text(original.replace("/usr/syno/bin/synosystemctl", str(controller)).replace("/bin/systemctl", str(controller)).replace("sleep 2", "sleep 0"))
             for action, control_status, expected in [("start", 9, 9), ("stop", 8, 8), ("status", 0, 0), ("status", 1, 3)]:
                 with self.subTest(action=action, status=control_status):
-                    result = subprocess.run(["sh", str(script), action], env=dict(os.environ, TEST_EXIT=str(control_status)))
+                    result = subprocess.run(["sh", str(script), action], env=dict(os.environ, TEST_EXIT=str(control_status)), capture_output=True)
                     self.assertEqual(result.returncode, expected)
+
+    def test_start_waits_for_package_user_manager(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            calls = root / "calls"
+            controller = root / "controller"
+            controller.write_text(f'#!/bin/sh\necho "$@" >> {calls}\n[ "$(wc -l < {calls})" -ge 3 ]\n')
+            controller.chmod(0o755)
+            script = root / "lifecycle"
+            original = (ROOT / "package/scripts/start-stop-status").read_text()
+            script.write_text(original.replace("/usr/syno/bin/synosystemctl", str(controller)).replace("sleep 2", "sleep 0"))
+            result = subprocess.run(["sh", str(script), "start"], capture_output=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(calls.read_text().splitlines(), ["start pkguser-KeepsNativeProbe.service"] * 3)
 
 
 if __name__ == "__main__":
