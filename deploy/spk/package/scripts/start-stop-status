@@ -2,7 +2,19 @@
 set -eu
 unit=pkguser-KeepsNativeProbe.service
 case "${1:-}" in
-    start) exec /usr/syno/bin/synosystemctl start "$unit" ;;
+    start)
+        # At boot DSM may run this before the package user's systemd manager accepts connections; start fails with no retry from DSM.
+        attempt=1
+        while :; do
+            status=0
+            /usr/syno/bin/synosystemctl start "$unit" || status=$?
+            [ "$status" -eq 0 ] && exit 0
+            [ "$attempt" -lt 90 ] || exit "$status"
+            printf 'Start attempt %s failed with status %s; retrying\n' "$attempt" "$status" >&2
+            attempt=$((attempt + 1))
+            sleep 2
+        done
+        ;;
     stop) exec /usr/syno/bin/synosystemctl stop "$unit" ;;
     status)
         state=$(/usr/syno/bin/synosystemctl get-active-status "$unit")
