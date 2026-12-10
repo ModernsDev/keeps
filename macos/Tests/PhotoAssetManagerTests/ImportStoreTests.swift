@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import KeepsAPI
 import Testing
@@ -88,6 +89,53 @@ import Testing
         #expect(snapshot.manifests.count == 2)
         #expect(snapshot.manifests.allSatisfy { $0.id == firstManifest.id && $0.targetPath == "incoming" })
         #expect(snapshot.manifests.allSatisfy { $0.files.map(\.id) == firstManifest.files.map(\.id) })
+    }
+
+    @Test func automaticallyResumesWhenSourceReturnsToOriginalPath() async throws {
+        try await checkSourceReconnect(restoreOriginalPath: true)
+    }
+
+    @Test func automaticallyResumesWhenBookmarkResolvesToRenamedSource() async throws {
+        try await checkSourceReconnect(restoreOriginalPath: false)
+    }
+
+    private func checkSourceReconnect(restoreOriginalPath: Bool) async throws {
+        let renamed = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let fixture = try makeFixture(afterFirstUpload: { root in
+            try FileManager.default.moveItem(at: root, to: renamed)
+        })
+        defer {
+            fixture.store.pause()
+            try? FileManager.default.removeItem(at: fixture.root)
+            try? FileManager.default.removeItem(at: renamed)
+        }
+        var waitingMessages: [String] = []
+        let subscription = fixture.store.$message.sink { message in
+            guard message.contains("来源已断开") else { return }
+            waitingMessages.append(message)
+            #expect(fixture.store.isBusy)
+            #expect(fixture.store.errorMessage == nil)
+            #expect(fixture.store.completedFiles == 1)
+            if restoreOriginalPath {
+                do { try FileManager.default.moveItem(at: renamed, to: fixture.root) }
+                catch { Issue.record(error); fixture.store.pause() }
+            }
+        }
+        defer { subscription.cancel() }
+
+        fixture.store.start(targetPath: "incoming")
+        try await waitForCompletion(fixture.store, attempts: 1_000)
+        #expect(waitingMessages == ["来源已断开：\(fixture.root.path)。重新连接后自动继续同一批次，已上传的文件不会重复上传。"])
+        #expect(fixture.store.isComplete)
+        #expect(fixture.store.errorMessage == nil)
+        #expect(fixture.store.job?.id == "import-job")
+        let expectedRoot = restoreOriginalPath ? fixture.root : renamed
+        #expect(fixture.store.source?.resolvingSymlinksInPath().path == expectedRoot.resolvingSymlinksInPath().path)
+        let snapshot = fixture.state.snapshot()
+        #expect(snapshot.events == ["prepare", "match:a.nef", "upload:a.nef", "prepare", "match:nested/b.heic", "upload:nested/b.heic", "finish"])
+        let firstManifest = try #require(snapshot.manifests.first)
+        #expect(snapshot.manifests.count == 2)
+        #expect(snapshot.manifests.allSatisfy { $0.id == firstManifest.id && $0.files.map(\.id) == firstManifest.files.map(\.id) })
     }
 
     @Test func preservedStructureSurvivesUploadRetry() async throws {
@@ -320,13 +368,13 @@ import Testing
         }
     }
 
-    private func makeFixture(failUpload: Bool = false, failFinish: Bool = false, skipFirst: Bool = false, publishing: Bool = false, failPrepare: Bool = false, failPublication: Bool = false, acceptFailedUpload: Bool = false, gatedPipeline: Bool = false, parallelMedia: Bool = false, persistenceDirectory: URL? = nil) throws -> (root: URL, store: ImportStore, state: ImportScenario) {
+    private func makeFixture(failUpload: Bool = false, failFinish: Bool = false, skipFirst: Bool = false, publishing: Bool = false, failPrepare: Bool = false, failPublication: Bool = false, acceptFailedUpload: Bool = false, gatedPipeline: Bool = false, parallelMedia: Bool = false, persistenceDirectory: URL? = nil, afterFirstUpload: (@Sendable (URL) throws -> Void)? = nil) throws -> (root: URL, store: ImportStore, state: ImportScenario) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root.appendingPathComponent("nested"), withIntermediateDirectories: true)
         try Data("abc".utf8).write(to: root.appendingPathComponent("a.nef"))
         try Data("abc".utf8).write(to: root.appendingPathComponent("nested/b.heic"))
         let host = UUID().uuidString.lowercased() + ".invalid"
-        let state = ImportScenario(failUpload: failUpload, failFinish: failFinish, skipFirst: skipFirst, publishing: publishing, failPrepare: failPrepare, failPublication: failPublication, acceptFailedUpload: acceptFailedUpload, gatedPipeline: gatedPipeline, parallelMedia: parallelMedia)
+        let state = ImportScenario(failUpload: failUpload, failFinish: failFinish, skipFirst: skipFirst, publishing: publishing, failPrepare: failPrepare, failPublication: failPublication, acceptFailedUpload: acceptFailedUpload, gatedPipeline: gatedPipeline, parallelMedia: parallelMedia, afterFirstUpload: { try afterFirstUpload?(root) })
         ImportProtocol.scenarios.register(state, host: host)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ImportProtocol.self]
@@ -336,8 +384,8 @@ import Testing
         return (root, store, state)
     }
 
-    private func waitForCompletion(_ store: ImportStore) async throws {
-        for _ in 0..<400 {
+    private func waitForCompletion(_ store: ImportStore, attempts: Int = 400) async throws {
+        for _ in 0..<attempts {
             if !store.isBusy { return }
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -356,6 +404,7 @@ private final class ImportScenario: @unchecked Sendable {
     private let publishing: Bool
     private let gatedPipeline: Bool
     private let parallelMedia: Bool
+    private let afterFirstUpload: @Sendable () throws -> Void
     private var claimedMedia = 0
     private var progressPolls = 0
     private var pending: [String: ImportProtocol] = [:]
@@ -366,7 +415,8 @@ private final class ImportScenario: @unchecked Sendable {
     private var matched: Set<UUID> = []
     private var events: [String] = []
 
-    init(failUpload: Bool, failFinish: Bool, skipFirst: Bool, publishing: Bool, failPrepare: Bool, failPublication: Bool, acceptFailedUpload: Bool, gatedPipeline: Bool, parallelMedia: Bool) {
+    init(failUpload: Bool, failFinish: Bool, skipFirst: Bool, publishing: Bool, failPrepare: Bool, failPublication: Bool, acceptFailedUpload: Bool, gatedPipeline: Bool, parallelMedia: Bool, afterFirstUpload: @escaping @Sendable () throws -> Void) {
+        self.afterFirstUpload = afterFirstUpload
         self.parallelMedia = parallelMedia
         self.gatedPipeline = gatedPipeline
         self.acceptFailedUpload = acceptFailedUpload
@@ -474,7 +524,7 @@ private final class ImportScenario: @unchecked Sendable {
                 if acceptFailedUpload { uploaded.insert(file.id) }
                 throw NSError(domain: "ImportTest", code: 422, userInfo: [NSLocalizedDescriptionKey: "source rejected"])
             }
-            uploaded.insert(file.id)
+            if uploaded.insert(file.id).inserted, uploaded.count == 1 { try afterFirstUpload() }
             return Data("{}".utf8)
         }
         if path.hasSuffix("/worker/claim") {

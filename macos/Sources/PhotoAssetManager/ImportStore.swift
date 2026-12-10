@@ -26,6 +26,7 @@ final class ImportStore: ObservableObject {
     private var sources: [ImportSourceFile] = []
     private var operation: Task<Void, Never>?
     private var activeFileID: UUID?
+    private var isWaitingForSource = false
 
     @Published private(set) var indexTotal = 0
     @Published private(set) var indexedFiles = 0
@@ -108,9 +109,9 @@ final class ImportStore: ObservableObject {
         isBusy = true
         errorMessage = nil
         operation = Task {
-            let access = source?.startAccessingSecurityScopedResource() ?? false
+            var accessedSource = source.flatMap { $0.startAccessingSecurityScopedResource() ? $0 : nil }
             defer {
-                if access { source?.stopAccessingSecurityScopedResource() }
+                accessedSource?.stopAccessingSecurityScopedResource()
                 activeFileID = nil
                 isBusy = false
                 operation = nil
@@ -122,32 +123,9 @@ final class ImportStore: ObservableObject {
                     try await inventory(source: source, targetPath: targetPath)
                     try persist()
                 }
-                let heartbeat = Task {
-                    while !Task.isCancelled {
-                        do {
-                            try await Task.sleep(for: .seconds(60))
-                            if let id = self.manifest?.id { try await self.client.heartbeatImport(id: id, workerID: self.workerID) }
-                        } catch is CancellationError { return }
-                        catch { self.report(error) }
-                    }
-                }
+                let heartbeat = Task { await heartbeatImport() }
                 defer { heartbeat.cancel() }
-                try Task.checkCancellation()
-                while true {
-                    do {
-                        if isFinishing, let manifest { try await runMediaPipeline(id: manifest.id) }
-                        else { try await upload() }
-                        break
-                    } catch KeepsAPIError.http(let status, let body) where status == 429 || status >= 500 {
-                        report(KeepsAPIError.http(status, body))
-                        message = "服务器暂时不可用，正在恢复同一导入批次…"
-                        try await Task.sleep(for: .seconds(3))
-                    } catch let error as URLError where [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(error.code) {
-                        report(error)
-                        message = "连接中断，正在恢复同一导入批次…"
-                        try await Task.sleep(for: .seconds(3))
-                    }
-                }
+                try await runImport(accessedSource: &accessedSource)
             } catch is CancellationError {
                 message = isFinishing ? "Mac 处理已暂停，NAS 继续后台导入。点击继续导入可恢复处理。" : "导入已暂停，可以继续。已上传的文件保留在 NAS。"
             } catch let error as URLError where error.code == .cancelled {
@@ -157,6 +135,82 @@ final class ImportStore: ObservableObject {
                 message = "导入未完成。可重试此批次，已上传的文件不会重复上传。"
             }
         }
+    }
+
+    private func heartbeatImport() async {
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(for: .seconds(60))
+                if let id = manifest?.id { try await client.heartbeatImport(id: id, workerID: workerID) }
+            } catch is CancellationError { return }
+            catch { if !Task.isCancelled, !isWaitingForSource { report(error) } }
+        }
+    }
+
+    private func runImport(accessedSource: inout URL?) async throws {
+        while true {
+            try Task.checkCancellation()
+            do {
+                if isFinishing, let manifest { try await runMediaPipeline(id: manifest.id) }
+                else { try await upload() }
+                return
+            } catch {
+                try Task.checkCancellation()
+                guard !(error is CancellationError), !isFinishing, let source, !isSourceReachable(source) else {
+                    try await retryImport(after: error)
+                    continue
+                }
+                let (root, stale) = try await waitForSource(at: source)
+                accessedSource?.stopAccessingSecurityScopedResource()
+                accessedSource = root.startAccessingSecurityScopedResource() ? root : nil
+                try updateSource(root, previousRoot: source, stale: stale)
+            }
+        }
+    }
+
+    private func retryImport(after error: Error) async throws {
+        switch error {
+        case KeepsAPIError.http(let status, let body) where status == 429 || status >= 500:
+            report(KeepsAPIError.http(status, body))
+            message = "服务器暂时不可用，正在恢复同一导入批次…"
+        case let error as URLError where [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(error.code):
+            report(error)
+            message = "连接中断，正在恢复同一导入批次…"
+        default: throw error
+        }
+        try await Task.sleep(for: .seconds(3))
+    }
+
+    private func isSourceReachable(_ root: URL) -> Bool {
+        (try? root.checkResourceIsReachable()) == true
+    }
+
+    private func waitForSource(at previousRoot: URL) async throws -> (URL, Bool) {
+        guard let bookmark else { throw KeepsAPIError.invalidResponse }
+        isWaitingForSource = true
+        defer { isWaitingForSource = false }
+        errorMessage = nil
+        message = "来源已断开：\(previousRoot.path)。重新连接后自动继续同一批次，已上传的文件不会重复上传。"
+        while true {
+            try await Task.sleep(for: .seconds(1))
+            try Task.checkCancellation()
+            var stale = false
+            if let root = try? URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI, .withoutMounting], bookmarkDataIsStale: &stale), isSourceReachable(root) {
+                return (root, stale)
+            }
+        }
+    }
+
+    private func updateSource(_ root: URL, previousRoot: URL, stale: Bool) throws {
+        let moved = root.path != previousRoot.path
+        if moved {
+            sources = sources.map {
+                ImportSourceFile(url: root.appendingPathComponent($0.sourcePath), sourcePath: $0.sourcePath, size: $0.size, modifiedAt: $0.modifiedAt)
+            }
+        }
+        source = root
+        if stale { bookmark = try root.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) }
+        if moved || stale { try persist() }
     }
 
     func pause() { operation?.cancel() }
