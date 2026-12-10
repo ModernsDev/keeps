@@ -594,11 +594,11 @@ final class ThumbnailBackgroundDelegate: NSObject, UIApplicationDelegate {
     static func startForegroundMaintenance(library: IOSLibraryStore) async {
         await IOSThumbnailDownload.shared.waitForInterruptedWork()
         if let previous = activeWork {
-            // An expired task must release the database before its foreground replacement starts.
+            // Every activation leads with a catalog sync; earlier thumbnail or backup work resumes after it.
+            previous.cancel()
             await previous.value
             guard !Task.isCancelled else { return }
             await library.refresh()
-            if !previous.isCancelled { return }
         }
         guard !Task.isCancelled, library.configuration != nil,
               activeWork == nil, !IOSThumbnailDownload.shared.isRunning else { return }
