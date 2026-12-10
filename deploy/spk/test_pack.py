@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).parent
@@ -27,8 +29,15 @@ class PackageTests(unittest.TestCase):
             binary.chmod(0o755)
             (payload / "bin").chmod(0o700)
             output = root / "probe.spk"
-            packer.pack(payload, output)
+            subprocess.run([sys.executable, str(ROOT / "pack.py"), "--payload", str(payload),
+                            "--output", str(output), "--version", "0.1.0-0198"], check=True)
             with tarfile.open(output) as archive:
+                metadata = archive.extractfile("INFO").read().decode().splitlines()
+                self.assertIn('version="0.1.0-0198"', metadata)
+                self.assertNotIn('version="0.0.0-0000"', metadata)
+                self.assertIn('package="KeepsNativeProbe"', metadata)
+                self.assertIn('displayname="Keeps"', metadata)
+                self.assertIn('description="Keeps photo library server."', metadata)
                 privilege = json.load(archive.extractfile("conf/privilege"))
                 self.assertEqual(privilege["defaults"], {"run-as": "package"})
                 self.assertNotIn("ctrl-script", privilege)
@@ -36,6 +45,7 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(archive.getmember("scripts/postinst").mode, 0o755)
                 unit = archive.extractfile("conf/systemd/pkguser-KeepsNativeProbe.service").read().decode()
                 self.assertNotIn("User=root", unit)
+                self.assertIn("Description=Keeps photo library server\n", unit)
                 self.assertIn("KillMode=mixed\n", unit)
                 self.assertIn("Slice=KeepsNativeProbe.slice\n", unit)
                 with tarfile.open(fileobj=io.BytesIO(archive.extractfile("package.tgz").read())) as inner:
@@ -43,6 +53,20 @@ class PackageTests(unittest.TestCase):
                     self.assertEqual(inner.getmember("runtime").mode, 0o755)
                     self.assertEqual(inner.getmember("bin/launch-probe").mode, 0o755)
                     self.assertTrue(inner.getmember("bin/keeps-server").mode & 0o111)
+
+    def test_pack_rejects_invalid_versions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "test.spk"
+            for version in ["0.1.0-198", "0.1.0-10000", "0.1-0198", "0.1.0-0198\n", "v0.1.0-0198"]:
+                with self.subTest(version=version), self.assertRaisesRegex(ValueError, "Invalid SPK version"):
+                    packer.pack(temporary, output, version)
+            self.assertFalse(output.exists())
+
+    def test_pack_requires_info_version_line(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(packer, "TEMPLATE", Path(temporary)):
+            (Path(temporary) / "INFO").write_text('package="KeepsNativeProbe"\n')
+            with self.assertRaisesRegex(ValueError, "version line"):
+                packer.render_info("0.1.0-0198")
 
     def test_install_preserves_data_and_token(self):
         with tempfile.TemporaryDirectory() as temporary:

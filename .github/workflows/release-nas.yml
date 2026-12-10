@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Verify release source
         env:
@@ -33,7 +34,9 @@ jobs:
           docker build --platform linux/amd64 -f server/Dockerfile -t "$image" .
           python3 deploy/spk/export_runtime.py --image "$image" --output "$payload"
           printf '%s\n' "$GITHUB_SHA" | tee "$payload/source-revision" > "$output/source-revision"
-          python3 deploy/spk/pack.py --payload "$payload" --output "$output/KeepsNativeProbe.spk"
+          version=$(printf '0.1.0-%04d' "$(git rev-list --first-parent --count HEAD)")
+          printf '%s\n' "$version" > "$output/version"
+          python3 deploy/spk/pack.py --payload "$payload" --output "$output/KeepsNativeProbe.spk" --version "$version"
           (cd "$output" && sha256sum KeepsNativeProbe.spk > SHA256SUMS)
       - name: Check origin/main again before publication
         env:

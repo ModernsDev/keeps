@@ -1,5 +1,5 @@
 [Unit]
-Description=Keeps isolated native feasibility probe
+Description=Keeps photo library server
 
 [Service]
 Type=simple
