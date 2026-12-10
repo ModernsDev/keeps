@@ -33,7 +33,7 @@ codex-secret run chuan-nas -- python3 deploy/spk/release.py deploy
 
 升级时，发布命令停服，新包的 `postupgrade` 持锁清理遗留的 `.upgrade-*.partial` 目录，备份双库和配置（不含 `maintenance`），校验通过后保留最新 3 个 `upgrade-<UTC 时间>-<旧版本>-to-<新版本>` 目录，再释放锁并执行迁移。同版本重装跳过备份，仍执行迁移。没有现存主库时跳过备份和迁移。
 
-安装版本和源提交核对通过后，发布命令启动服务并轮询 `/healthz`，最多等待 15 分钟。健康检查通过后才更新 NAS 发布目录的 `current` 和 `previous`，只保留这两个版本。失败时保留现场，不自动回滚。首次接管旧安装时若没有既有 `current`，需等下一次成功升级后才有 `previous` 可回滚。
+安装版本和源提交核对通过后，发布命令启动服务并轮询 `/healthz`，最多等待 15 分钟。健康检查通过后才更新 NAS 发布目录 `/volume2/@appdata/KeepsNativeProbe/releases`（不放个人文件夹）的 `current` 和 `previous`，只保留这两个版本。失败时保留现场，不自动回滚。首次接管旧安装时若没有既有 `current`，需等下一次成功升级后才有 `previous` 可回滚。
 
 重试时若 DSM 已装好目标版本，发布命令核对源提交和套件运行状态，按需启动服务，再做健康检查并切换链接。发布和回滚共用 NAS 发布目录的 `.release-in-progress` 锁。若发布进程被强制终止并留下该空目录，确认没有发布或安装仍在执行后再移除。
 
@@ -61,6 +61,6 @@ DSM 已装版本等于 `current` 时，回滚到 `previous`，通过健康检查
 
 恢复只写 Keeps 状态和配置，保留当前 `KEEPS_ROOT`，恢复前状态保存在该目录的 `backups/restore-before-*`。恢复后须核对服务健康、资料库及整理数据。尚未完成 Hyper Backup 备份和恢复验证前，不删除旧数据库备份。
 
-`/volume2/docker/keeps/releases/` 是历史部署目录，不作为长期备份位置；其中还混有 RAW、照片和修复前副本，禁止整目录删除。旧 Docker 服务 `keeps-control-plane` 已退役并保持停止；它保存的是迁移时点的旧状态，不能启动、恢复或替代当前服务。NAS 服务只能通过本说明中的 SPK 流程部署。原片始终保留原位，不参与套件清理。
+旧 Docker 部署目录 `/volume2/docker/keeps` 已在按照片身份核对后删除，旧服务 `keeps-control-plane` 已退役。NAS 服务只能通过本说明中的 SPK 流程部署。原片始终保留原位，不参与套件清理。
 
 接口线程保持正常 CPU/I/O 优先级，照片处理、编码、导入发布、移动、回收及离线导出在线程级使用 `Nice=10` 和 best-effort I/O 优先级 7，避免整个套件降级拖慢元数据同步。
