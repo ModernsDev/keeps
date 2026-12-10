@@ -116,7 +116,7 @@ class ShellTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             certificate = b"distribution-certificate"
-            application = hashlib.sha1(certificate).hexdigest().upper()
+            application = "C2248F9DEFF5BBCC36C188B5F4EE538F00E21A7E"
             profile = {"TeamIdentifier": ["3TZ6RCL8NE"], "UUID": "profile-id",
                        "DeveloperCertificates": [certificate],
                        "Entitlements": {"application-identifier": "3TZ6RCL8NE.com.hechuan.Keeps"}}
