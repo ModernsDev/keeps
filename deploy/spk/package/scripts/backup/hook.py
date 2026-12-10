@@ -78,13 +78,12 @@ def copy_maintenance(source, target):
         shutil.copytree(source, target)
 
 
-def require_export_space(temp, root):
+def require_export_space(temp, root, maintenance=True):
     files = [root / name for name in DATABASES]
     files += [Path(str(root / name) + '-wal') for name in DATABASES]
     files += [VAR / name for name in CONFIGS]
-    maintenance = root / 'maintenance'
-    if maintenance.exists():
-        files += [path for path in maintenance.rglob('*') if path.is_file()]
+    if maintenance and (root / 'maintenance').exists():
+        files += [path for path in (root / 'maintenance').rglob('*') if path.is_file()]
     size = sum(path.stat().st_size for path in files if path.exists())
     # Allow SQLite page overhead without filling the DSM system partition.
     required = size + max(64 * 1024 * 1024, size // 20)
@@ -99,8 +98,8 @@ def export_state(temp):
     write_export(temp, state_root())
 
 
-def write_export(temp, root):
-    require_export_space(temp, root)
+def write_export(temp, root, maintenance=True):
+    require_export_space(temp, root, maintenance)
     destination = temp / 'keeps'
     destination.mkdir(mode=0o700)
     schemas = {name: backup_db(root / name, destination / name) for name in DATABASES}
@@ -108,7 +107,8 @@ def write_export(temp, root):
     for name in CONFIGS:
         if (VAR / name).exists():
             shutil.copyfile(VAR / name, destination / 'config' / name)
-    copy_maintenance(root / 'maintenance', destination / 'maintenance')
+    if maintenance:
+        copy_maintenance(root / 'maintenance', destination / 'maintenance')
     manifest = {'version': VERSION, 'files': {}, 'schema_versions': schemas}
     for path in destination.rglob('*'):
         if path.is_file():
@@ -180,7 +180,8 @@ def import_state(temp, *, locked_root=None):
     for name in CONFIGS:
         if (VAR / name).exists():
             shutil.copyfile(VAR / name, saved / 'config' / name)
-    if (root / 'maintenance').exists():
+    # Upgrade backups omit maintenance, so rollback leaves the live copy in place.
+    if locked_root is None and (root / 'maintenance').exists():
         os.rename(root / 'maintenance', saved / 'maintenance')
     for name in DATABASES:
         target = root / name

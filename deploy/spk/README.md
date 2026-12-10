@@ -31,7 +31,7 @@ codex-secret run chuan-nas -- python3 deploy/spk/release.py deploy
 
 ## 升级与恢复
 
-升级时，发布命令停服，新包的 `postupgrade` 持锁清理遗留的 `.upgrade-*.partial` 目录，备份双库、配置和维护状态，校验通过后保留最新 3 个 `upgrade-*` 目录，再释放锁并执行迁移。同版本重装跳过备份，仍执行迁移。没有现存主库时跳过备份和迁移。
+升级时，发布命令停服，新包的 `postupgrade` 持锁清理遗留的 `.upgrade-*.partial` 目录，备份双库和配置（不含 `maintenance`），校验通过后保留最新 3 个 `upgrade-<UTC 时间>-<旧版本>-to-<新版本>` 目录，再释放锁并执行迁移。同版本重装跳过备份，仍执行迁移。没有现存主库时跳过备份和迁移。
 
 安装版本和源提交核对通过后，发布命令启动服务并轮询 `/healthz`，最多等待 15 分钟。健康检查通过后才更新 NAS 发布目录的 `current` 和 `previous`，只保留这两个版本。失败时保留现场，不自动回滚。首次接管旧安装时若没有既有 `current`，需等下一次成功升级后才有 `previous` 可回滚。
 

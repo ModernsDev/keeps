@@ -82,19 +82,31 @@ class UpgradeTests(unittest.TestCase):
         self.assert_rows(self.root, 'original')
         self.assertEqual((self.var / 'access-token').read_text(), 'access-token\n')
 
+    def test_upgrade_backup_excludes_maintenance_and_restore_keeps_it(self):
+        (self.root / 'maintenance').mkdir()
+        (self.root / 'maintenance/log.jsonl').write_text('live')
+        backup = self.upgrade_backup()
+        self.assertFalse((backup / 'keeps/maintenance').exists())
+        with closing(sqlite3.connect(self.root / hook.DATABASES[1])) as db:
+            db.execute('PRAGMA user_version=3')
+        self.invoke('restore', str(backup))
+        self.assert_rows(self.root, 'original')
+        self.assertEqual((self.root / 'maintenance/log.jsonl').read_text(), 'live')
+
     def test_prune_only_old_upgrade_directories(self):
         self.backups.mkdir()
         old = ['upgrade-2000010{}T000000Z-0.1.0-0001-to-0.1.0-0002'.format(day)
                for day in range(1, 6)]
         for name in old + ['restore-before-history', 'manual']:
             (self.backups / name).mkdir()
+        (self.backups / 'upgrade-before-schema26-413c588').mkdir()
         (self.backups / 'upgrade-0000-file').write_text('keep')
         (self.backups / 'upgrade-0000-link').symlink_to('manual', target_is_directory=True)
         self.invoke('postupgrade')
         newest, = self.backups.glob('upgrade-*-to-0.1.0-0199')
         self.assertEqual({p.name for p in self.backups.iterdir()},
                          {newest.name, *old[-2:], 'restore-before-history', 'manual',
-                          'upgrade-0000-file', 'upgrade-0000-link'})
+                          'upgrade-before-schema26-413c588', 'upgrade-0000-file', 'upgrade-0000-link'})
 
     def test_busy_lock_rejects_upgrade_and_restore_before_writes(self):
         with self.lock.open('a') as lock:
