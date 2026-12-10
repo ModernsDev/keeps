@@ -71,7 +71,7 @@ class ReleaseTests(unittest.TestCase):
 
 
 SPK = "KeepsNativeProbe.spk"
-RELEASES = "/var/services/homes/hechuan/keeps-releases"
+RELEASES = "/volume2/@appdata/KeepsNativeProbe/releases"
 SCRIPTS = "/var/packages/KeepsNativeProbe/scripts"
 TARGET = "/var/packages/KeepsNativeProbe/target"
 PASSWORD = "test $'password'"
@@ -208,7 +208,8 @@ class DeploymentTests(unittest.TestCase):
             self.events.append("publish")
             translated[0] = sys.executable
         else:
-            self.assertIn(command[0], ["mkdir", "rmdir", "cat", "readlink", "test"])
+            self.assertIn(command[0], ["install", "id", "mkdir", "rmdir", "cat", "readlink", "test"])
+            self.assertEqual(sudo, command[0] == "install")
         return LOCAL_RUN(translated, cwd=self.root, check=True, capture_output=True, text=True).stdout
 
     def test_deploy_does_not_publish_a_stale_or_modified_package(self):

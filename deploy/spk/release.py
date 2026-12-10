@@ -14,7 +14,7 @@ import time
 
 REPO = "ModernsDev/keeps"
 NAS = "chuan-nas"
-RELEASES = "/var/services/homes/hechuan/keeps-releases"
+RELEASES = "/volume2/@appdata/KeepsNativeProbe/releases"
 PACKAGE_ID = "KeepsNativeProbe"
 PACKAGE = PACKAGE_ID + ".spk"
 INSTALLED = "/var/packages/" + PACKAGE_ID
@@ -110,7 +110,7 @@ def password():
 
 @contextmanager
 def release_lock():
-    ssh("mkdir", "-p", RELEASES)
+    ssh("install", "-d", "-m", "750", "-o", ssh("id", "-un"), RELEASES, sudo=True)
     lock = RELEASES + "/.release-in-progress"
     ssh("mkdir", lock)
     try:
