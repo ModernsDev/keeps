@@ -3,6 +3,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import fcntl
 import os
+import re
 from pathlib import Path
 import shutil
 import sqlite3
@@ -10,6 +11,8 @@ import subprocess
 import tempfile
 
 from backup import hook
+
+UPGRADE_BACKUP = re.compile(r'upgrade-\d{8}T\d{6}Z-.+-to-.+')
 
 
 @contextmanager
@@ -33,14 +36,15 @@ def backup_before_upgrade(root):
         stamp, os.environ['SYNOPKG_OLD_PKGVER'], os.environ['SYNOPKG_PKGVER'])
     partial = Path(tempfile.mkdtemp(prefix='.' + name + '-', suffix='.partial', dir=backups))
     try:
-        hook.write_export(partial, root)
+        hook.write_export(partial, root, maintenance=False)
         hook.validate_backup(partial)
         partial.rename(backups / name)
     finally:
         if partial.exists():
             shutil.rmtree(partial)
     print('Upgrade backup saved at ' + str(backups / name), flush=True)
-    versions = sorted(p for p in backups.glob('upgrade-*') if not p.is_symlink() and p.is_dir())
+    versions = sorted(p for p in backups.iterdir()
+                      if UPGRADE_BACKUP.fullmatch(p.name) and not p.is_symlink() and p.is_dir())
     for previous in versions[:-3]:
         shutil.rmtree(previous)
 
