@@ -1,0 +1,189 @@
+name: Release iOS TestFlight
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  eligibility:
+    name: Check iOS release scope
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    outputs:
+      release: ${{ steps.scope.outputs.release }}
+    steps:
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          eligible=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name == "iOS Simulator build" and .conclusion == "success")] | length > 0')
+          echo "release=$eligible" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Archive and upload
+    needs: eligibility
+    if: needs.eligibility.outputs.release == 'true'
+    # Keep one pending upload; never interrupt an upload already in progress.
+    concurrency:
+      group: ios-testflight
+      cancel-in-progress: false
+    outputs:
+      build: ${{ steps.version.outputs.build }}
+      version: ${{ steps.version.outputs.version }}
+    runs-on: macos-15
+    environment: ios-testflight
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      CI_RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Validate toolchain and release version
+        id: version
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          BUILD_NUMBER=$((CI_RUN_NUMBER + 100))
+          test "$BUILD_NUMBER" -ge 1 && test "$BUILD_NUMBER" -le 9999
+          MARKETING_VERSION=$(sed -nE 's/^[[:space:]]*MARKETING_VERSION = ([0-9.]+);$/\1/p' ios/KeepsIOS.xcodeproj/project.pbxproj | sort -u)
+          test -n "$MARKETING_VERSION" && test "$(printf '%s\n' "$MARKETING_VERSION" | wc -l)" -eq 1
+          printf 'BUILD_NUMBER=%s\nMARKETING_VERSION=%s\n' "$BUILD_NUMBER" "$MARKETING_VERSION" >> "$GITHUB_ENV"
+          printf 'build=%s\nversion=%s\n' "$BUILD_NUMBER" "$MARKETING_VERSION" >> "$GITHUB_OUTPUT"
+      - name: Install App Store Connect client runtime
+        run: brew install uv
+      - name: Check for an existing upload
+        id: existing
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          uv run --script scripts/app_store_connect.py ios status --build "$BUILD_NUMBER" > "$RUNNER_TEMP/build-status.json"
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+
+          builds = json.loads((Path(os.environ["RUNNER_TEMP"]) / "build-status.json").read_text())["builds"]
+          for build in builds:
+              if build.get("processingState") in {"INVALID", "FAILED"}:
+                  raise SystemExit("Apple rejected this build; push a new commit for a new build number.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"uploaded={'true' if builds else 'false'}\n")
+          PYTHON
+      - name: Import signing certificates
+        if: steps.existing.outputs.uploaded != 'true'
+        env:
+          IOS_SIGNING_P12_BASE64: ${{ secrets.IOS_SIGNING_P12_BASE64 }}
+          IOS_SIGNING_P12_PASSWORD: ${{ secrets.IOS_SIGNING_P12_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          test -n "$IOS_SIGNING_P12_BASE64"
+          test -n "$IOS_SIGNING_P12_PASSWORD"
+          test -n "$IOS_PROVISIONING_PROFILE_BASE64"
+          umask 077
+          KEYCHAIN_PATH="$RUNNER_TEMP/keeps-signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          printf '%s' "$IOS_SIGNING_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/keeps-signing.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/keeps-signing.p12" -P "$IOS_SIGNING_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "$HOME/Library/Keychains/login.keychain-db"
+          security find-identity -v -p basic "$KEYCHAIN_PATH" > "$RUNNER_TEMP/signing-identities.txt"
+          rm -f "$RUNNER_TEMP/keeps-signing.p12"
+          printf '%s' "$IOS_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/keeps.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/keeps.mobileprovision" > "$RUNNER_TEMP/keeps-profile.plist"
+          python3 - <<'PYTHON'
+          import hashlib, os, pathlib, plistlib, shutil
+          temporary = pathlib.Path(os.environ["RUNNER_TEMP"])
+          profile = plistlib.loads((temporary / "keeps-profile.plist").read_bytes())
+          if profile["TeamIdentifier"] != ["3TZ6RCL8NE"] or profile["Entitlements"]["application-identifier"] != "3TZ6RCL8NE.com.hechuan.Keeps":
+              raise ValueError("分发 profile 的团队或 Bundle ID 不匹配。")
+          profiles = pathlib.Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles"
+          profiles.mkdir(parents=True, exist_ok=True)
+          installed = profiles / (profile["UUID"] + ".mobileprovision")
+          shutil.copyfile(temporary / "keeps.mobileprovision", installed)
+          options = plistlib.loads(pathlib.Path("scripts/ExportOptions.testflight.plist").read_bytes())
+          identities = (temporary / "signing-identities.txt").read_text()
+          application = hashlib.sha1(profile["DeveloperCertificates"][0]).hexdigest().upper()
+          if application not in identities:
+              raise ValueError("Keychain 缺少 profile 对应的有效应用签名身份。")
+          options.update(signingStyle="manual", signingCertificate=application,
+                         provisioningProfiles={"com.hechuan.Keeps": profile["UUID"]})
+          export = temporary / "ExportOptions.plist"
+          export.write_bytes(plistlib.dumps(options))
+          with open(os.environ["GITHUB_ENV"], "a") as environment:
+              environment.write(f"EXPORT_OPTIONS_PLIST={export}\nIOS_INSTALLED_PROFILE={installed}\n")
+          PYTHON
+      - name: Archive
+        if: steps.existing.outputs.uploaded != 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          test -n "$ASC_KEY_ID" && test -n "$ASC_ISSUER_ID" && test -n "$ASC_PRIVATE_KEY"
+          bash scripts/testflight.sh ios archive
+      - name: Upload to TestFlight
+        if: steps.existing.outputs.uploaded != 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: bash scripts/testflight.sh ios upload
+      - name: Report upload completion
+        run: echo "Uploaded iOS $MARKETING_VERSION ($BUILD_NUMBER). Apple availability is checked by the separate processing job." >> "$GITHUB_STEP_SUMMARY"
+      - name: Clean up signing material
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/keeps-signing.keychain-db"; then
+            security delete-keychain "$RUNNER_TEMP/keeps-signing.keychain-db"
+          fi
+          rm -f "$RUNNER_TEMP/keeps-signing.p12"
+          rm -f "$RUNNER_TEMP/keeps.mobileprovision" "$RUNNER_TEMP/keeps-profile.plist" "$RUNNER_TEMP/ExportOptions.plist" "$RUNNER_TEMP/signing-identities.txt"
+          if test -n "${IOS_INSTALLED_PROFILE:-}"; then
+            rm -f "$IOS_INSTALLED_PROFILE"
+          fi
+
+  processing:
+    name: Confirm TestFlight availability
+    needs: release
+    runs-on: ubuntu-24.04
+    environment: ios-testflight
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'PyJWT[crypto]>=2.10,<3'
+      - name: Wait for this build to become installable
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          BUILD_NUMBER: ${{ needs.release.outputs.build }}
+          MARKETING_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          python scripts/app_store_connect.py ios wait --build "$BUILD_NUMBER" --version "$MARKETING_VERSION"
+          echo "iOS $MARKETING_VERSION ($BUILD_NUMBER) is available for internal TestFlight testing." >> "$GITHUB_STEP_SUMMARY"

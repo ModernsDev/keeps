@@ -73,7 +73,7 @@ macOS 与 iOS 以 TestFlight 内部测试为主要分发渠道，使用 ClimaMin
 
 归档分别位于 `ios/.build/testflight/KeepsIOS.xcarchive` 和 `macos/.build/testflight/Keeps.xcarchive`。上传支持本机加密凭据库注入的 App Store Connect API Key，未配置时使用 Xcode 已登录的团队账号与自动签名，不在仓库保存凭据。上传不会重建源码；修改后必须重新归档，每次发布前递增对应工程的 build number。Apple 完成处理并在 TestFlight 显示 `Testing` 后才算分发完成，上传成功不等于已经可安装。
 
-App Store Connect 已创建应用记录：[Keeps 照片库（iOS）](https://appstoreconnect.apple.com/apps/6816541067/testflight)，Bundle ID `com.hechuan.Keeps`；[Keeps 照片库 for Mac](https://appstoreconnect.apple.com/apps/6816541220/testflight)，Bundle ID `local.keeps`。两端的“Keeps 内部测试”组均启用自动分发，目前仅加入账号本人。两端保留现有 bundle ID，使用独立的应用记录。macOS 发布工程启用 App Sandbox 和出站网络权限；沙盒签名版本的连接设置与 Keychain 访问需要实机验收，必要时在应用设置中重新连接 NAS。
+App Store Connect 已创建应用记录：[Keeps 照片库（iOS）](https://appstoreconnect.apple.com/apps/6816541067/testflight)，Bundle ID `com.hechuan.Keeps`；[Keeps 照片库 for Mac](https://appstoreconnect.apple.com/apps/6816541220/testflight)，Bundle ID `local.keeps`。两端的“Keeps 内部测试”组均启用自动分发。两端保留现有 bundle ID，使用独立的应用记录。macOS 发布工程启用 App Sandbox 和出站网络权限；沙盒签名版本的连接设置与 Keychain 访问需要实机验收，必要时在应用设置中重新连接 NAS。
 
 TestFlight 构建有效期为 90 天，需要持续发布新构建。该渠道用于测试，未提交 App Store 正式上架审核。
 
@@ -83,7 +83,7 @@ TestFlight 构建有效期为 90 天，需要持续发布新构建。该渠道�
 
 ## GitHub CI
 
-`.github/workflows/ci.yml` 在 main push、所有 PR 和手动触发时运行。push 按上一次成功 CI 至当前提交的变化选择 Rust、Python、共享 Swift、macOS 与 iOS 检查，避免漏掉被取消或失败的提交；PR 按分支差异选择，手动触发运行全部检查。Apple 平台与共享库并行验证，SwiftPM/Xcode Debug 和 Cargo 使用工具链隔离的构建缓存；密钥扫描及发布脚本测试每次运行。CI 仅有读取权限，不持有 Apple 或 NAS 凭据；纯服务端修改不会触发 macOS TestFlight 发布。
+`.github/workflows/ci.yml` 在 main push、所有 PR 和手动触发时运行。push 按上一次成功 CI 至当前提交的变化选择 Rust、Python、共享 Swift、macOS 与 iOS 检查，避免漏掉被取消或失败的提交；PR 按分支差异选择，手动触发运行全部检查。Apple 平台与共享库并行验证，SwiftPM/Xcode Debug 和 Cargo 使用工具链隔离的构建缓存；密钥扫描及发布脚本测试每次运行。CI 仅有读取权限，不持有 Apple 或 NAS 凭据；main 上 CI 通过且对应 Apple 平台检查成功后，`release-macos.yml` 与 `release-ios.yml` 自动归档并上传 TestFlight（构建号为 CI 运行序号 + 100），纯服务端修改不会触发。iOS 发布使用 `ios-testflight` environment（仅允许 main）：`ASC_KEY_ID`、`ASC_ISSUER_ID`、`ASC_PRIVATE_KEY`、`IOS_SIGNING_P12_BASE64`（Apple Development 与 Apple Distribution 身份及私钥）、`IOS_SIGNING_P12_PASSWORD`、`IOS_PROVISIONING_PROFILE_BASE64`（`com.hechuan.Keeps` 的 iOS App Store profile），证书或 profile 到期前须更新。
 
 本机 API 查询：`codex-secret run app-store-connect -- bash scripts/testflight.sh macos status`（iOS 将 `macos` 换为 `ios`）。同一入口支持 `archive` 和 `upload`，私钥由加密凭据库注入。
 
