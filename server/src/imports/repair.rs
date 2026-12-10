@@ -363,7 +363,6 @@ mod tests {
         state.jobs.add_folder("lib", ".")?;
         let mut batch = prepare(
             &state.jobs,
-            &state.store,
             "lib",
             Prepare {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -378,6 +377,9 @@ mod tests {
                 }],
             },
         )?;
+        batch.files[0].awaiting_plan = false;
+        batch.files[0].file_name = "photo.HEIC".into();
+        batch.finish_requested = true;
         let output = root.join(&batch.files[0].file_name);
         fs::write(&output, b"damaged!")?;
         fs::write(root.join("photo.xmp"), b"permanent-photo-identity")?;
@@ -556,6 +558,7 @@ mod tests {
     #[tokio::test]
     async fn normal_upload_rejects_camera_checksum_mismatch() -> Result<()> {
         let (_dir, state, mut batch) = fixture()?;
+        batch.finish_requested = false;
         batch.files[0].uploaded = false;
         batch.files[0].published = false;
         batch.files[0].received_sha256 = None;

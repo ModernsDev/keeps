@@ -59,6 +59,7 @@ public struct KeepsImportFinish: Decodable, Sendable {
     public var thumbnailCompleted: Int?
     public var skippedFiles: Int?
     public var duplicatePaths: [String]?
+    public var plannedFiles: Int?
     public var completedFiles: Int
     public var totalFiles: Int
     public var job: KeepsJob?
