@@ -12,7 +12,7 @@ import sys
 import tempfile
 import uuid
 
-VAR = Path('/var/packages/KeepsNativeProbe/var')
+VAR = Path(os.environ.get('SYNOPKG_PKGVAR', '/var/packages/KeepsNativeProbe/var'))
 CONTROLLER = '/usr/syno/bin/synopkg'
 DATABASES = ('db/control_plane.sqlite', 'db/jobs.sqlite')
 CONFIGS = ('original-root', 'server-url', 'server-overrides', 'access-token')
@@ -96,7 +96,10 @@ def require_export_space(temp, root):
 
 def export_state(temp):
     require_stopped()
-    root = state_root()
+    write_export(temp, state_root())
+
+
+def write_export(temp, root):
     require_export_space(temp, root)
     destination = temp / 'keeps'
     destination.mkdir(mode=0o700)
@@ -154,15 +157,21 @@ def inherit_owner(path, reference):
     os.chown(str(path), owner.st_uid, owner.st_gid)
 
 
-def import_state(temp):
-    require_stopped()
+def import_state(temp, *, locked_root=None):
+    if locked_root is None:
+        require_stopped()
+        root = state_root()
+    else:
+        root = locked_root
     source, manifest = validate_backup(temp)
-    root = state_root()
     if not root.exists():
         root.mkdir(parents=True)
         inherit_owner(root, VAR)
-    (root / 'backups').mkdir(exist_ok=True)
-    saved = Path(tempfile.mkdtemp(prefix='restore-before-', dir=str(root / 'backups')))
+    backups = root / 'backups'
+    if not backups.exists():
+        backups.mkdir()
+        inherit_owner(backups, root)
+    saved = Path(tempfile.mkdtemp(prefix='restore-before-', dir=str(backups)))
     # Retain the complete previous state before replacing any live file.
     for name in DATABASES:
         if (root / name).exists():

@@ -70,7 +70,7 @@ class BackupTests(unittest.TestCase):
         binary.write_text('#!/bin/sh\nexit 0\n')
         binary.chmod(0o755)
         output = self.base / 'test.spk'
-        packer.pack(payload, output)
+        packer.pack(payload, output, '0.1.0-0198')
         with tarfile.open(output) as archive:
             self.assertFalse(any('__pycache__' in name or name.endswith('.pyc') for name in archive.getnames()))
             self.assertEqual(archive.extractfile('scripts/backup/version').read().strip(), b'1.0')
@@ -170,6 +170,8 @@ class BackupTests(unittest.TestCase):
         self.export()
         with patch.object(hook.os, 'chown') as chown:
             hook.import_state(self.backup)
+        owner = self.root.stat()
+        chown.assert_any_call(str(self.root / 'backups'), owner.st_uid, owner.st_gid)
         owner = self.var.stat()
         chown.assert_any_call(str(self.var / 'access-token.restore'), owner.st_uid, owner.st_gid)
         owner = (self.root / 'db').stat()
