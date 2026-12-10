@@ -28,4 +28,4 @@ if [ -f "$package/var/server-overrides" ]; then
     done < "$package/var/server-overrides"
 fi
 export PATH="$target/bin:/usr/bin:/bin"
-exec "$target/bin/keeps-server"
+exec "$target/bin/keeps-server" "$@"

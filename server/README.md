@@ -7,7 +7,7 @@ cargo test --manifest-path server/Cargo.toml
 cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
 docker build -f server/Dockerfile -t keeps-server:spk .
 python3 deploy/spk/export_runtime.py --image keeps-server:spk --output /tmp/keeps-native-payload
-python3 deploy/spk/pack.py --payload /tmp/keeps-native-payload --output /tmp/KeepsNativeProbe.spk
+python3 deploy/spk/pack.py --payload /tmp/keeps-native-payload --output /tmp/KeepsNativeProbe.spk --version 0.1.0-0000
 ```
 
 配置：
