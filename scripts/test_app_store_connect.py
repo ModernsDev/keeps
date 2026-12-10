@@ -109,6 +109,29 @@ class ShellTests(unittest.TestCase):
                 (root / "signing-identities.txt").write_text(identities.splitlines()[0])
                 with self.assertRaisesRegex(ValueError, "签名身份"):
                     exec(compile(source, str(workflow), "exec"), {})
+    def test_ios_export_uses_imported_distribution_identity(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/release-ios.yml"
+        source = workflow.read_text().split("          python3 - <<'PYTHON'\n")[-1].split("          PYTHON")[0]
+        source = "\n".join(line[10:] for line in source.splitlines())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            certificate = b"distribution-certificate"
+            application = "C2248F9DEFF5BBCC36C188B5F4EE538F00E21A7E"
+            profile = {"TeamIdentifier": ["3TZ6RCL8NE"], "UUID": "profile-id",
+                       "DeveloperCertificates": [certificate],
+                       "Entitlements": {"application-identifier": "3TZ6RCL8NE.com.hechuan.Keeps"}}
+            (root / "keeps-profile.plist").write_bytes(plistlib.dumps(profile))
+            (root / "keeps.mobileprovision").touch()
+            (root / "signing-identities.txt").write_text(f'1) {application} "Apple Distribution: ClimaMind LLC (3TZ6RCL8NE)"')
+            with patch.dict(os.environ, RUNNER_TEMP=temporary, GITHUB_ENV=str(root / "env")), \
+                 patch.object(Path, "home", return_value=root):
+                exec(compile(source, str(workflow), "exec"), {})
+                options = plistlib.loads((root / "ExportOptions.plist").read_bytes())
+                self.assertEqual(options["signingCertificate"], application)
+                self.assertEqual(options["provisioningProfiles"], {"com.hechuan.Keeps": "profile-id"})
+                (root / "signing-identities.txt").write_text("")
+                with self.assertRaisesRegex(ValueError, "签名身份"):
+                    exec(compile(source, str(workflow), "exec"), {})
     def test_forwarding_cleanup_and_partial_configuration(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
