@@ -627,7 +627,7 @@ struct DuplicateCheck {
 
 fn retained_file_size(path: &FsPath) -> Result<Option<u64>> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => Ok(meta.is_file().then(|| meta.len())),
+        Ok(meta) => Ok(meta.is_file().then_some(meta.len())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("检查重复候选文件 {}", path.display())),
     }
