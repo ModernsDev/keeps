@@ -1399,8 +1399,17 @@ async fn imports_flatten_grouped_files_verify_and_publish_only_on_finish() {
         "card3/nested/IMG.JPG.xmp",
         "card4/nested/IMG.JpEg",
     ];
-    let data = b"imported original";
-    let files:Vec<Value>=paths.iter().map(|p|json!({"id":uuid::Uuid::new_v4().to_string().to_uppercase(),"relativePath":p,"size":data.len(),"sha256":format!("{:x}",Sha256::digest(data))})).collect();
+    let bytes = |path: &str| -> &[u8] {
+        if path.ends_with(".xmp") {
+            br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""/></rdf:RDF></x:xmpmeta>"#
+        } else {
+            b"imported original"
+        }
+    };
+    let files: Vec<_> = paths.iter().map(|p| {
+        let data = bytes(p);
+        json!({"id":uuid::Uuid::new_v4().to_string().to_uppercase(),"relativePath":p,"size":data.len(),"sha256":format!("{:x}",Sha256::digest(data))})
+    }).collect();
     let manifest = json!({"id":batch,"targetPath":root,"files":files});
     let (status, prepared) = call(
         app.clone(),
@@ -1410,25 +1419,16 @@ async fn imports_flatten_grouped_files_verify_and_publish_only_on_finish() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{prepared}");
-    let names: Vec<_> = prepared["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["fileName"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        vec![
-            "IMG (1).CR3",
-            "IMG (1).CR3.xmp",
-            "IMG (1).heic",
-            "IMG (2).CR3",
-            "IMG (2).xmp",
-            "IMG (3).JPG",
-            "IMG (3).JPG.xmp",
-            "IMG (4).JpEg"
-        ]
-    );
+    let names = [
+        "IMG (1).CR3",
+        "IMG (1).CR3.xmp",
+        "IMG (1).heic",
+        "IMG (2).CR3",
+        "IMG (2).xmp",
+        "IMG (3).JPG",
+        "IMG (3).JPG.xmp",
+        "IMG (4).JpEg",
+    ];
     let finish_url = format!("/libraries/photos/imports/{batch}/finish");
     assert_eq!(
         call(app.clone(), "POST", &finish_url, Value::Null).await.0,
@@ -1469,7 +1469,7 @@ async fn imports_flatten_grouped_files_verify_and_publish_only_on_finish() {
                         .method("PUT")
                         .uri(&url)
                         .header("authorization", format!("Bearer {SIGNING_KEY}"))
-                        .body(Body::from(data.as_slice()))
+                        .body(Body::from(bytes(paths[index])))
                         .unwrap(),
                 )
                 .await
@@ -1498,10 +1498,26 @@ async fn imports_flatten_grouped_files_verify_and_publish_only_on_finish() {
     );
     let completed = call(app.clone(), "POST", &finish_url, Value::Null).await;
     assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
+    let (_, published) = call(
+        app.clone(),
+        "POST",
+        "/libraries/photos/imports",
+        manifest.clone(),
+    )
+    .await;
+    for (relative, name) in paths.iter().zip(names) {
+        let item = published["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["relativePath"] == *relative)
+            .unwrap();
+        assert_eq!(item["fileName"], name);
+    }
     let repeated = call(app.clone(), "POST", &finish_url, Value::Null).await;
     assert_eq!(completed.1["job"]["id"], repeated.1["job"]["id"]);
-    for name in names {
-        assert_eq!(std::fs::read(root.join(name)).unwrap(), data);
+    for (relative, name) in paths.iter().zip(names) {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), bytes(relative));
     }
     assert_eq!(std::fs::read(root.join("IMG.CR3")).unwrap(), b"existing");
     let mut changed = manifest.clone();
@@ -1878,7 +1894,7 @@ async fn imports_without_client_digest_validate_size_and_resume_staged_upload() 
 }
 
 #[tokio::test]
-async fn cross_directory_import_skip_reports_existing_path_and_needs_no_index_job() {
+async fn imports_cross_directory_skip_reports_existing_path_and_needs_no_index_job() {
     use sha2::{Digest, Sha256};
     let dir = tempfile::tempdir().unwrap();
     let state = state(dir.path());
@@ -1897,43 +1913,61 @@ async fn cross_directory_import_skip_reports_existing_path_and_needs_no_index_jo
     let batch = uuid::Uuid::new_v4();
     let file = uuid::Uuid::new_v4();
     let sidecar = uuid::Uuid::new_v4();
-    let mut files = json!([
+    let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""/></rdf:RDF></x:xmpmeta>"#;
+    let target = root.join("target");
+    let manifest = json!({"id":batch,"targetPath":target,"deduplicate":true,"files":[
         {"id":file,"relativePath":"photo.jpg","size":8},
-        {"id":sidecar,"relativePath":"photo.jpg.xmp","size":3}
-    ]);
+        {"id":sidecar,"relativePath":"photo.jpg.xmp","size":xmp.len()}
+    ]});
     let (status, body) = call(
         app.clone(),
         "POST",
         "/libraries/photos/imports",
-        json!({"id":batch,"targetPath":root.join("target"),"deduplicate":true,"files":files}),
+        manifest.clone(),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    files[0]["sha256"] = json!(hash);
-    files[1]["sha256"] = json!(format!("{:x}", Sha256::digest(b"xmp")));
-    let url = format!("/libraries/photos/imports/{batch}/files/{file}/match");
+    let finish_url = format!("/libraries/photos/imports/{batch}/finish");
+    for (id, bytes) in [(file, b"original".as_slice()), (sidecar, xmp.as_slice())] {
+        upload_import_fixture(&app, batch, id, bytes).await;
+        let stage = target.join(format!(".keeps-import-{batch}-{id}"));
+        assert_eq!(std::fs::read(stage).unwrap(), bytes);
+    }
+    let (_, staged) = call(app.clone(), "GET", &finish_url, Value::Null).await;
+    assert_eq!(staged["status"], "uploading");
+    assert_eq!(staged["completedFiles"], 0);
+    assert!(staged["job"].is_null());
+    let (status, queued) = call(
+        app.clone(),
+        "POST",
+        &format!("{finish_url}?async=true"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{queued}");
+    assert_eq!(queued["status"], "publishing");
     for _ in 0..2 {
-        let (status, body) = call(app.clone(), "POST", &url, json!({"files":files})).await;
+        let (status, body) = call(app.clone(), "POST", &finish_url, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "finished");
+        let (_, resumed) = call(
+            app.clone(),
+            "POST",
+            "/libraries/photos/imports",
+            manifest.clone(),
+        )
+        .await;
         assert!(
-            body["files"]
+            resumed["files"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|f| f["skipped"] == true
+                .all(|f| f["matched"] == true
+                    && f["skipped"] == true
                     && f["uploaded"] == true
                     && f["duplicatePath"] == json!(original))
         );
     }
-    let (status, body) = call(
-        app.clone(),
-        "POST",
-        &format!("/libraries/photos/imports/{batch}/finish"),
-        Value::Null,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["status"], "finished", "{body}");
     let (status, body) = call(
         app,
         "GET",
@@ -2036,21 +2070,32 @@ async fn stage_import_with_xmp(
     .await;
     assert_eq!(status, StatusCode::OK, "{prepared}");
     for (id, _, bytes) in files {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/libraries/photos/imports/{batch}/files/{id}"))
-                    .header("authorization", format!("Bearer {SIGNING_KEY}"))
-                    .body(Body::from(bytes))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        upload_import_fixture(&app, batch, id, &bytes).await;
     }
     batch
+}
+
+async fn upload_import_fixture(
+    app: &axum::Router,
+    batch: uuid::Uuid,
+    id: uuid::Uuid,
+    bytes: &[u8],
+) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/libraries/photos/imports/{batch}/files/{id}"))
+                .header("authorization", format!("Bearer {SIGNING_KEY}"))
+                .body(Body::from(bytes.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 }
 
 #[tokio::test]
@@ -2156,9 +2201,9 @@ async fn imports_deduplicate_skips_existing_group_and_rechecks_before_finish() {
             &json!({"originalFilename":"existing.CR3","contentFingerprint":hash,"metadataFingerprint":"test","rating":0,"flagState":"unflagged","tags":[],"createdAt":"2024-01-01T00:00:00Z","updatedAt":"2024-01-01T00:00:00Z"})
         ).unwrap();
         let app = router(state.clone());
-        let batch = uuid::Uuid::new_v4().to_string();
-        let file = uuid::Uuid::new_v4().to_string();
-        let mut manifest = json!({"id":batch,"targetPath":root,"deduplicate":true,"files":[{
+        let batch = uuid::Uuid::new_v4();
+        let file = uuid::Uuid::new_v4();
+        let mut manifest = json!({"id":batch,"targetPath":root,"deduplicate":true,"workerID":"import-mac","files":[{
             "id":file,"relativePath":"card/IMG.CR3","size":8
         }]});
         let (status, prepared) = call(
@@ -2170,31 +2215,28 @@ async fn imports_deduplicate_skips_existing_group_and_rechecks_before_finish() {
         .await;
         assert_eq!(status, StatusCode::OK, "{prepared}");
         assert_eq!(prepared["files"][0]["skipped"], false);
-        let match_url = format!("/libraries/photos/imports/{batch}/files/{file}/match");
+        upload_import_fixture(&app, batch, file, b"original").await;
+        let stage = root.join(format!(".keeps-import-{batch}-{file}"));
+        assert_eq!(std::fs::read(&stage).unwrap(), b"original");
+        let (_, staged) = call(
+            app.clone(),
+            "POST",
+            "/libraries/photos/imports",
+            manifest.clone(),
+        )
+        .await;
+        assert_eq!(staged["files"][0]["uploaded"], true);
+        assert_eq!(staged["files"][0]["matched"], false);
+        manifest["deduplicate"] = json!(false);
         assert_eq!(
             call(
                 app.clone(),
                 "POST",
-                &match_url,
-                json!({"files":manifest["files"]})
+                "/libraries/photos/imports",
+                manifest.clone()
             )
             .await
             .0,
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
-        let mut matching = manifest["files"].clone();
-        matching[0]["sha256"] = json!(format!("{:x}", Sha256::digest(b"original")));
-        let (status, prepared) =
-            call(app.clone(), "POST", &match_url, json!({"files":matching})).await;
-        assert_eq!(status, StatusCode::OK, "{prepared}");
-        assert_eq!(prepared["files"][0]["fileName"], "existing.CR3");
-        assert_eq!(prepared["files"][0]["skipped"], true);
-        assert_eq!(prepared["files"][0]["uploaded"], true);
-        manifest["deduplicate"] = json!(false);
-        assert_eq!(
-            call(app.clone(), "POST", "/libraries/photos/imports", manifest)
-                .await
-                .0,
             StatusCode::CONFLICT
         );
         if changed {
@@ -2217,6 +2259,29 @@ async fn imports_deduplicate_skips_existing_group_and_rechecks_before_finish() {
             "{}",
             finished.1
         );
+        if changed {
+            assert_eq!(std::fs::read(&original).unwrap(), b"modified");
+            assert!(stage.is_file());
+            continue;
+        }
+        assert_eq!(std::fs::read(&original).unwrap(), b"original");
+        assert!(!stage.exists());
+        state.store.reconcile_cache().unwrap();
+        let (status, claim) = call(
+            app.clone(),
+            "POST",
+            "/libraries/photos/worker/claim",
+            json!({"workerID":"import-mac", "importID":batch}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{claim}");
+        assert_eq!(claim["task"]["filename"], "existing.CR3", "{claim}");
+        manifest["deduplicate"] = json!(true);
+        let (_, resumed) = call(app.clone(), "POST", "/libraries/photos/imports", manifest).await;
+        assert_eq!(resumed["files"][0]["fileName"], "existing.CR3");
+        assert_eq!(resumed["files"][0]["matched"], true);
+        assert_eq!(resumed["files"][0]["skipped"], true);
+        assert_eq!(resumed["files"][0]["uploaded"], true);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     }
 }

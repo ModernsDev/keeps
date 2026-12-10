@@ -3,19 +3,6 @@ import Testing
 @testable import PhotoAssetManager
 
 struct ImportSourceTests {
-    @Test func readsPermanentIDFromAnXMPSidecar() throws {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("xmp")
-        defer { try? FileManager.default.removeItem(at: path) }
-        let id = UUID()
-        let xml = """
-        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
-          <rdf:Description><xmp:Identifier><rdf:Bag><rdf:li>https://keeps.photos/photo/\(id.uuidString)</rdf:li></rdf:Bag></xmp:Identifier></rdf:Description>
-        </rdf:RDF>
-        """
-        try Data(xml.utf8).write(to: path)
-        #expect(try ImportSource.sidecarPhotoID(path) == id)
-    }
-
     @Test func recursivelyFindsPhotosAndAssociatedSidecarsWithoutChangingSources() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -68,15 +55,6 @@ struct ImportSourceTests {
         #expect(throws: (any Error).self) { try ImportSource.scan(root.appendingPathComponent("linked")) }
     }
 
-    @Test func photoGroupsKeepDirectoryScopeAndAllSidecarForms() {
-        let group = ImportSource.groupKey("Trip/IMG.NEF")
-        for path in ["Trip/img.jpg", "Trip/IMG.HEIC", "Trip/img.xmp", "Trip/IMG.NEF.xmp"] {
-            #expect(ImportSource.groupKey(path) == group)
-        }
-        #expect(ImportSource.groupKey("Elsewhere/IMG.NEF") != group)
-        #expect(ImportSource.groupKey("trip/IMG.NEF") != group)
-    }
-
     @Test func videoGroupsIncludeEverySupportedFormatAndSidecarForm() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -85,10 +63,9 @@ struct ImportSourceTests {
             let name = "clip." + ext
             try Data([1]).write(to: root.appendingPathComponent(name))
             try Data([2]).write(to: root.appendingPathComponent(name + ".xmp"))
-            #expect(ImportSource.groupKey(name) == ImportSource.groupKey(name + ".xmp"))
-            #expect(ImportSource.groupKey(name) == ImportSource.groupKey("clip.xmp"))
+            try Data([3]).write(to: root.appendingPathComponent("clip.xmp"))
         }
-        #expect(try ImportSource.scan(root).count == 14)
+        #expect(try ImportSource.scan(root).count == 15)
     }
 
     @Test func missingSourceFailsInsteadOfReportingEmptySuccess() {

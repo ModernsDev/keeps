@@ -280,16 +280,9 @@ public final class KeepsClient: Sendable {
         let (data, response) = try await session.data(for: request)
         return try JSONDecoder().decode(KeepsImportBatch.self, from: checkedData(data, response))
     }
-    public func matchImportFiles(batchID: UUID, fileID: UUID, files: [KeepsImportFile], photoID: UUID? = nil) async throws -> KeepsImportBatch {
-        struct MatchRequest: Encodable { let files: [KeepsImportFile]; let photoID: UUID? }
-        let request = try makeRequest("POST", library + ["imports", batchID.uuidString, "files", fileID.uuidString, "match"], body: JSONEncoder().encode(MatchRequest(files: files, photoID: photoID)))
-        let (data, response) = try await session.data(for: request)
-        return try JSONDecoder().decode(KeepsImportBatch.self, from: checkedData(data, response))
-    }
-    public func uploadImportFile(batchID: UUID, fileID: UUID, source: URL, sha256: String? = nil, progress: @escaping @Sendable (Int64) -> Void) async throws {
+    public func uploadImportFile(batchID: UUID, fileID: UUID, source: URL, progress: @escaping @Sendable (Int64) -> Void) async throws {
         var request = try makeRequest("PUT", library + ["imports", batchID.uuidString, "files", fileID.uuidString])
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        request.setValue(sha256, forHTTPHeaderField: "X-Keeps-Source-SHA256")
         request.timeoutInterval = 3600
         let (data, response) = try await session.upload(for: request, fromFile: source, delegate: KeepsUploadProgress(progress))
         _ = try checkedData(data, response)

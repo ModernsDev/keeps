@@ -22,7 +22,9 @@ use std::{
     sync::Arc,
 };
 use tokio::io::AsyncWriteExt;
+mod planning;
 mod repair;
+use planning::{group_suffixes, plan_batch};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -50,12 +52,18 @@ struct File {
     #[serde(flatten)]
     input: InputFile,
     file_name: String,
+    #[serde(default)]
+    awaiting_plan: bool,
+    #[serde(default)]
+    identity_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     received_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     source_identity_tags: serde_json::Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     matched_photo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unverified_duplicate_assets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repair: Option<repair::Repair>,
     #[serde(default)]
@@ -289,7 +297,7 @@ fn existing_batch(
     }
     Ok(None)
 }
-fn prepare(jobs: &Jobs, store: &Store, library: &str, mut input: Prepare) -> Result<Batch> {
+fn prepare(jobs: &Jobs, library: &str, mut input: Prepare) -> Result<Batch> {
     let _guard = jobs.directory_mutation.read().unwrap();
     crate::directory_move::ensure_reconciled(jobs)?;
     ensure!(
@@ -335,43 +343,34 @@ fn prepare(jobs: &Jobs, store: &Store, library: &str, mut input: Prepare) -> Res
     if let Some(batch) = existing_batch(&jobs.db.lock().unwrap(), library, &input, &destination)? {
         return Ok(batch);
     }
-    let mut directories: BTreeMap<std::path::PathBuf, SourceGroups> = BTreeMap::new();
-    for (key, entries) in groups {
-        let parent = if input.preserve_structure {
-            FsPath::new(&entries[0].0.relative_path)
+    let mut files = Vec::with_capacity(input.files.len());
+    for entries in groups.into_values() {
+        group_suffixes(&entries)?;
+        if input.preserve_structure {
+            let parent = FsPath::new(&entries[0].0.relative_path)
                 .parent()
-                .unwrap_or(FsPath::new(""))
-        } else {
-            FsPath::new("")
-        };
-        import_directory(&destination, parent, false)?;
-        directories
-            .entry(parent.to_path_buf())
-            .or_default()
-            .insert(key, entries);
-    }
-    let db = jobs.db.lock().unwrap();
-    if let Some(batch) = existing_batch(&db, library, &input, &destination)? {
-        return Ok(batch);
-    }
-    let reservations = reserved_batches(&db)?;
-    drop(db);
-    let catalog = store.read()?;
-    let mut files = Vec::new();
-    for (parent, groups) in directories {
-        let directory = destination.join(&parent);
-        for mut file in plan_files(
-            &reservations,
-            &directory,
-            &groups,
-            false,
-            &destination_files(&catalog, library, &directory)?,
-            None,
-        )? {
-            if file.duplicate_path.is_none() {
-                file.file_name = parent.join(&file.file_name).to_string_lossy().into_owned();
-            }
-            files.push(file);
+                .context("source parent")?;
+            import_directory(&destination, parent, false)?;
+        }
+        for (input, _, _) in entries {
+            files.push(File {
+                file_name: input.relative_path.clone(),
+                input,
+                awaiting_plan: true,
+                identity_pending: false,
+                received_sha256: None,
+                source_identity_tags: Default::default(),
+                matched_photo_id: None,
+                unverified_duplicate_assets: Vec::new(),
+                repair: None,
+                skipped: false,
+                duplicate_path: None,
+                matched: false,
+                publication_pending: false,
+                digest_stamp: None,
+                uploaded: false,
+                published: false,
+            });
         }
     }
     let batch = Batch {
@@ -389,184 +388,6 @@ fn prepare(jobs: &Jobs, store: &Store, library: &str, mut input: Prepare) -> Res
     save(&jobs.db.lock().unwrap(), library, &batch)?;
     Ok(batch)
 }
-type SourceGroups = BTreeMap<String, Vec<(InputFile, String, String)>>;
-fn reserved_batches(db: &rusqlite::Connection) -> Result<Vec<Batch>> {
-    let mut stmt = db.prepare("SELECT manifest FROM imports")?;
-    stmt.query_map([], |row| row.get::<_, String>(0))?
-        .map(|raw| Ok(serde_json::from_str(&raw?)?))
-        .collect()
-}
-fn plan_files(
-    batches: &[Batch],
-    destination: &FsPath,
-    groups: &SourceGroups,
-    deduplicate: bool,
-    existing: &[DestinationFile],
-    matching_batch: Option<&str>,
-) -> Result<Vec<File>> {
-    let mut reserved: HashSet<String> = existing
-        .iter()
-        .map(|file| file.name.to_lowercase())
-        .collect();
-    let existing_groups = if deduplicate {
-        existing_groups(existing)
-    } else {
-        BTreeMap::new()
-    };
-    let source_ids: HashSet<_> = groups
-        .values()
-        .flatten()
-        .map(|(file, _, _)| file.id.as_str())
-        .collect();
-    let mut pending_names = HashSet::new();
-    for batch in batches {
-        for file in batch
-            .files
-            .iter()
-            .filter(|file| file.duplicate_path.is_none())
-        {
-            if matching_batch == Some(batch.id.as_str())
-                && source_ids.contains(file.input.id.as_str())
-            {
-                continue;
-            }
-            let path = FsPath::new(&batch.target_path).join(&file.file_name);
-            if path.parent() == Some(destination) {
-                let name = path
-                    .file_name()
-                    .context("reserved filename")?
-                    .to_string_lossy()
-                    .to_lowercase();
-                if !file.published {
-                    pending_names.insert(name.clone());
-                }
-                reserved.insert(name);
-            }
-        }
-    }
-    let mut occupied_stems: HashSet<String> =
-        reserved.iter().map(|name| destination_stem(name)).collect();
-    let mut files = Vec::new();
-    for entries in groups.values() {
-        ensure!(
-            entries
-                .iter()
-                .any(|e| !e.2.to_ascii_lowercase().ends_with(".xmp")),
-            invalid("XMP must accompany a photo or video file with the same source stem")
-        );
-        let stem = &entries
-            .iter()
-            .find(|e| !e.2.to_ascii_lowercase().ends_with(".xmp"))
-            .context("photo group is empty")?
-            .1;
-        let mut suffixes = Vec::new();
-        for (_, _, suffix) in entries {
-            if suffix.eq_ignore_ascii_case(".xmp") {
-                suffixes.push(".xmp".to_owned());
-            } else if suffix.to_ascii_lowercase().ends_with(".xmp") {
-                let source_extension = &suffix[..suffix.len() - 4];
-                let matching = entries
-                    .iter()
-                    .find(|e| e.2.eq_ignore_ascii_case(source_extension))
-                    .ok_or_else(|| invalid("appended XMP must accompany its matching original"))?;
-                suffixes.push(format!("{}.xmp", matching.2));
-            } else {
-                suffixes.push(suffix.clone());
-            }
-        }
-        if deduplicate {
-            ensure!(
-                suffixes
-                    .iter()
-                    .map(|suffix| suffix.to_lowercase())
-                    .collect::<HashSet<_>>()
-                    .len()
-                    == suffixes.len(),
-                invalid("case-insensitive duplicate filenames within source group")
-            );
-            if let Some(matches) = matching_existing_group(
-                entries,
-                &suffixes,
-                &pending_names,
-                &reserved,
-                &existing_groups,
-            ) {
-                for ((input, _, _), (name, skipped)) in entries.iter().zip(matches) {
-                    reserved.insert(name.to_lowercase());
-                    pending_names.insert(name.to_lowercase());
-                    occupied_stems.insert(destination_stem(&name));
-                    files.push(File {
-                        repair: None,
-                        input: input.clone(),
-                        file_name: name,
-                        received_sha256: if skipped { input.sha256.clone() } else { None },
-                        source_identity_tags: Default::default(),
-                        matched_photo_id: None,
-                        skipped,
-                        duplicate_path: None,
-                        matched: true,
-                        publication_pending: !skipped,
-                        digest_stamp: None,
-                        uploaded: skipped,
-                        published: skipped,
-                    });
-                }
-                continue;
-            }
-        }
-        let mut number = 0;
-        loop {
-            let names: Vec<_> = suffixes
-                .iter()
-                .map(|suffix| {
-                    if number == 0 {
-                        format!("{stem}{suffix}")
-                    } else {
-                        format!("{stem} ({number}){suffix}")
-                    }
-                })
-                .collect();
-            let unique: HashSet<_> = names.iter().map(|n| n.to_lowercase()).collect();
-            ensure!(
-                unique.len() == names.len(),
-                invalid("case-insensitive duplicate filenames within source group")
-            );
-            ensure!(
-                names.iter().all(|n| n.len() <= 255),
-                invalid("destination filename exceeds 255 bytes")
-            );
-            if occupied_stems.contains(&destination_stem(&names[0]))
-                || names.iter().any(|n| reserved.contains(&n.to_lowercase()))
-            {
-                number += 1;
-                continue;
-            }
-            occupied_stems.insert(destination_stem(&names[0]));
-            for ((input, _, _), name) in entries.iter().zip(names) {
-                reserved.insert(name.to_lowercase());
-                pending_names.insert(name.to_lowercase());
-                files.push(File {
-                    repair: None,
-                    input: input.clone(),
-                    file_name: name,
-                    received_sha256: None,
-                    source_identity_tags: Default::default(),
-                    matched_photo_id: None,
-                    skipped: false,
-                    duplicate_path: None,
-                    matched: false,
-                    publication_pending: true,
-                    digest_stamp: None,
-                    uploaded: false,
-                    published: false,
-                });
-            }
-            break;
-        }
-    }
-    Ok(files)
-}
-
 // Walk each ancestor without following symlinks, including when a directory was
 // added after prepare. Excluded scanner directories cannot contain imports.
 fn import_directory(root: &FsPath, relative: &FsPath, create: bool) -> Result<std::path::PathBuf> {
@@ -740,10 +561,6 @@ pub fn router() -> Router<Arc<AppState>> {
             post(prepare_handler).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route(
-            "/libraries/{library}/imports/{batch}/files/{file}/match",
-            post(match_handler),
-        )
-        .route(
             "/libraries/{library}/imports/{batch}/files/{file}",
             put(upload).layer(DefaultBodyLimit::disable()),
         )
@@ -764,12 +581,11 @@ async fn prepare_handler(
     let batch = tokio::task::spawn_blocking(move || -> Result<Batch> {
         let _guard = state.jobs.import_mutation.lock().unwrap();
         let input: Prepare = serde_json::from_value(body.clone())?;
-        let batch = prepare(&state.jobs, &state.store, &library, input)?;
+        let batch = prepare(&state.jobs, &library, input)?;
         if let Some(worker) = body["workerID"].as_str() {
-            reserve_compute(&state, &library, &batch, worker)?;
+            reserve_compute(&state.store, &library, &batch, Some(worker))?;
         }
-        resume_pipeline(&state, &library, &batch.id)?;
-        load(&state.jobs.db.lock().unwrap(), &library, &batch.id)
+        Ok(batch)
     })
     .await
     .map_err(anyhow::Error::from)??;
@@ -777,220 +593,6 @@ async fn prepare_handler(
         serde_json::to_value(batch).map_err(anyhow::Error::from)?,
     ))
 }
-#[derive(Deserialize)]
-struct MatchGroup {
-    files: Vec<InputFile>,
-    #[serde(rename = "photoID")]
-    photo_id: Option<uuid::Uuid>,
-}
-
-// Match one complete photo, keeping its original and sidecars together.
-fn match_group(
-    jobs: &Jobs,
-    (store, photo_id): (&Store, Option<uuid::Uuid>),
-    library: &str,
-    id: &str,
-    file_id: &str,
-    mut inputs: Vec<InputFile>,
-) -> Result<Batch> {
-    let _directory_guard = jobs.directory_mutation.read().unwrap();
-    crate::directory_move::ensure_reconciled(jobs)?;
-    let mut batch = load(&jobs.db.lock().unwrap(), library, id)?;
-    ensure!(
-        batch.deduplicate,
-        invalid("deduplication is not enabled for this batch")
-    );
-    let file_id = uuid(file_id)?;
-    let selected = batch
-        .files
-        .iter()
-        .find(|file| file.input.id == file_id)
-        .ok_or_else(|| invalid("file not found"))?;
-    let key = group(&selected.input)?.0;
-    let indices = batch
-        .files
-        .iter()
-        .enumerate()
-        .filter_map(|(index, file)| {
-            (group(&file.input)
-                .map(|value| value.0 == key)
-                .unwrap_or(false))
-            .then_some(index)
-        })
-        .collect::<Vec<_>>();
-    for input in &mut inputs {
-        input.id = uuid(&input.id)?;
-    }
-    ensure!(
-        inputs.len() == indices.len(),
-        invalid("match requires the complete photo group")
-    );
-    let mut ids = HashSet::new();
-    for input in &inputs {
-        let original = indices
-            .iter()
-            .map(|index| &batch.files[*index])
-            .find(|file| file.input.id == input.id)
-            .ok_or_else(|| invalid("file belongs to another photo group"))?;
-        ensure!(
-            ids.insert(&input.id)
-                && input.relative_path == original.input.relative_path
-                && input.size == original.input.size,
-            conflict("match manifest differs from prepared source")
-        );
-        ensure!(
-            input
-                .sha256
-                .as_ref()
-                .is_some_and(|digest| digest.len() == 64
-                    && digest
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
-            invalid("match requires SHA256 for every file")
-        );
-        ensure!(
-            original
-                .input
-                .sha256
-                .as_ref()
-                .is_none_or(|digest| Some(digest) == input.sha256.as_ref()),
-            conflict("source digest changed")
-        );
-        if original.matched {
-            ensure!(
-                original.received_sha256 == input.sha256,
-                conflict("source digest changed after matching")
-            );
-        }
-    }
-    if indices
-        .iter()
-        .all(|index| batch.files[*index].matched || batch.files[*index].uploaded)
-    {
-        batch.files = indices
-            .iter()
-            .map(|index| batch.files[*index].clone())
-            .collect();
-        return Ok(batch);
-    }
-    ensure!(
-        indices.iter().all(|index| !batch.files[*index].uploaded),
-        conflict("cannot rematch a partially uploaded photo")
-    );
-    let claimed_identity = photo_id.map(|id| id.to_string());
-    {
-        let db = jobs.db.lock().unwrap();
-        let mut query = db.prepare("SELECT EXISTS(SELECT 1 FROM import_match_claims WHERE library_id=? AND kind=? AND value=? AND (batch_id<>? OR group_id<>?))")?;
-        let keys = inputs
-            .iter()
-            .filter(|input| !input.relative_path.to_ascii_lowercase().ends_with(".xmp"))
-            .filter_map(|input| input.sha256.as_deref().map(|sha256| ("sha256", sha256)))
-            .chain(claimed_identity.as_deref().map(|id| ("photo_id", id)));
-        for (kind, value) in keys {
-            let taken: bool =
-                query.query_row(params![library, kind, value, batch.id, key], |r| r.get(0))?;
-            ensure!(
-                !taken,
-                conflict("已有导入任务正在处理同一张照片，请在该任务完成后重试")
-            );
-        }
-    }
-    let destination = target(jobs, library, &batch.target_path)?;
-    let parent = if batch.preserve_structure {
-        FsPath::new(&inputs[0].relative_path)
-            .parent()
-            .unwrap_or(FsPath::new(""))
-    } else {
-        FsPath::new("")
-    };
-    let directory = import_directory(&destination, parent, false)?;
-    let mut entries = Vec::new();
-    for input in &inputs {
-        let (_, stem, suffix) = group(input)?;
-        entries.push((input.clone(), stem, suffix));
-    }
-    let groups = BTreeMap::from([(key.clone(), entries)]);
-    let duplicate = cross_directory_duplicate(jobs, store, library, &directory, &inputs, photo_id)?;
-    let planned = if let Some(path) = duplicate {
-        indices
-            .iter()
-            .map(|i| {
-                let mut file = batch.files[*i].clone();
-                file.input.sha256 = inputs
-                    .iter()
-                    .find(|input| input.id == file.input.id)
-                    .and_then(|input| input.sha256.clone());
-                file.skipped = true;
-                file.uploaded = true;
-                file.published = true;
-                file.duplicate_path = Some(path.clone());
-                file
-            })
-            .collect()
-    } else {
-        let existing = destination_files(&store.read()?, library, &directory)?;
-        let reservations = reserved_batches(&jobs.db.lock().unwrap())?;
-        plan_files(
-            &reservations,
-            &directory,
-            &groups,
-            true,
-            &existing,
-            Some(&batch.id),
-        )?
-    };
-    for file in planned
-        .iter()
-        .filter(|file| file.skipped && file.duplicate_path.is_none())
-    {
-        let path = directory.join(&file.file_name);
-        ensure!(
-            DigestStamp::read(&path)?.size == file.input.size
-                && Some(&file_digest(jobs, library, &path)?) == file.input.sha256.as_ref(),
-            conflict(format!("已登记文件的内容发生变化：{}", path.display()))
-        );
-    }
-    let mut db = jobs.db.lock().unwrap();
-    let tx = db.transaction()?;
-    batch = load(&tx, library, id)?;
-    let mut result = Vec::new();
-    for mut file in planned {
-        let index = batch
-            .files
-            .iter()
-            .position(|entry| entry.input.id == file.input.id)
-            .context("import file disappeared")?;
-        file.received_sha256 = file.input.sha256.clone();
-        file.input = batch.files[index].input.clone();
-        if file.duplicate_path.is_none() {
-            file.file_name = parent.join(&file.file_name).to_string_lossy().into_owned();
-        }
-        file.matched = true;
-        file.matched_photo_id = claimed_identity.clone();
-        batch.files[index] = file.clone();
-        result.push(file);
-    }
-    let new_originals = result
-        .iter()
-        .filter(|file| !file.skipped && !file.file_name.to_ascii_lowercase().ends_with(".xmp"));
-    for file in new_originals.clone() {
-        let sha256 = file
-            .received_sha256
-            .as_deref()
-            .context("matched original lacks digest")?;
-        reserve_import_match(&tx, library, &batch, &key, "sha256", sha256, file)?;
-    }
-    if let Some(photo_id) = claimed_identity
-        && let Some(file) = new_originals.clone().next()
-    {
-        reserve_import_match(&tx, library, &batch, &key, "photo_id", &photo_id, file)?;
-    }
-    save(&tx, library, &batch)?;
-    tx.commit()?;
-    batch.files = result;
-    Ok(batch)
-}
-
 fn reserve_import_match(
     db: &rusqlite::Connection,
     library: &str,
@@ -1007,7 +609,7 @@ fn reserve_import_match(
         .as_deref()
         .context("matched original lacks digest")?;
     let reserved = db.execute(
-        "INSERT INTO import_match_claims(library_id,kind,value,batch_id,group_id,path,sha256) VALUES(?,?,?,?,?,?,?) ON CONFLICT(library_id,kind,value) DO UPDATE SET group_id=excluded.group_id WHERE batch_id=excluded.batch_id AND group_id=excluded.group_id",
+        "INSERT INTO import_match_claims(library_id,kind,value,batch_id,group_id,path,sha256) VALUES(?,?,?,?,?,?,?) ON CONFLICT(library_id,kind,value) DO UPDATE SET batch_id=excluded.batch_id WHERE batch_id=excluded.batch_id",
         params![library,kind,value,batch.id,group,path,sha256],
     )?;
     ensure!(
@@ -1017,115 +619,122 @@ fn reserve_import_match(
     Ok(())
 }
 
+#[derive(Default)]
+struct DuplicateCheck {
+    path: Option<String>,
+    unverified_assets: Vec<String>,
+}
+
+fn retained_file_size(path: &FsPath) -> Result<Option<u64>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file().then(|| meta.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("检查重复候选文件 {}", path.display())),
+    }
+}
+
+fn retained_group_matches(
+    jobs: &Jobs,
+    db: &rusqlite::Connection,
+    library: &str,
+    asset: &str,
+    location: &FsPath,
+    inputs: &[InputFile],
+) -> Result<bool> {
+    if retained_file_size(location)?.is_none() {
+        return Ok(false);
+    }
+    let parent = location.parent().context("missing duplicate directory")?;
+    let mut needed = HashSet::new();
+    for input in inputs
+        .iter()
+        .filter(|f| !f.relative_path.to_ascii_lowercase().ends_with(".xmp"))
+    {
+        needed.insert((
+            input.size,
+            input
+                .sha256
+                .as_deref()
+                .context("missing verified original digest")?
+                .to_owned(),
+        ));
+    }
+    let sizes: HashSet<_> = needed.iter().map(|(size, _)| *size).collect();
+    let mut query =
+        db.prepare_cached("SELECT path FROM catalog_paths WHERE library_id=? AND asset_id=?")?;
+    for path in query.query_map(params![library, asset], |r| r.get::<_, String>(0))? {
+        let path = std::path::PathBuf::from(path?);
+        if path.parent() != Some(parent) {
+            continue;
+        }
+        let Some(size) = retained_file_size(&path)? else {
+            continue;
+        };
+        if sizes.contains(&size) {
+            needed.remove(&(size, file_digest(jobs, library, &path)?));
+        }
+        if needed.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn cross_directory_duplicate(
     jobs: &Jobs,
-    store: &crate::store::Store,
+    store: &Store,
     library: &str,
     destination: &FsPath,
     inputs: &[InputFile],
     photo_id: Option<uuid::Uuid>,
-) -> Result<Option<String>> {
+) -> Result<DuplicateCheck> {
     let db = store.read()?;
-    let mut matched = BTreeMap::new();
+    let mut candidates = BTreeMap::new();
     if let Some(photo_id) = photo_id {
         let location: Option<(String, String)> = db
             .query_row(
                 "SELECT i.asset_id,l.path FROM catalog_identity_aliases i
-            JOIN catalog_asset_locations l ON l.library_id=i.library_id AND l.asset_id=i.asset_id
-            JOIN catalog_assets a ON a.library_id=i.library_id AND a.id=i.asset_id
-            WHERE i.library_id=? AND i.root_id=? AND a.trashed=0",
+             JOIN catalog_asset_locations l USING(library_id,asset_id)
+             JOIN catalog_assets a ON a.library_id=i.library_id AND a.id=i.asset_id
+             WHERE i.library_id=? AND i.root_id=? AND a.trashed=0",
                 params![library, photo_id.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((id, path)) = location {
-            match std::fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => {
-                    matched.insert(id, path);
-                }
-                Ok(_) => return Err(conflict("重复照片的图库路径不是普通文件，请先核对图库")),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(conflict("重复照片的图库路径已缺失，请先核对图库"));
-                }
-                Err(error) => return Err(error).context("inspect duplicate location"),
-            }
-        }
+        candidates.extend(location);
     }
-    for input in inputs {
-        if input.relative_path.to_ascii_lowercase().ends_with(".xmp") {
-            continue;
-        }
-        let mut statement = db.prepare("SELECT DISTINCT a.id,p.path,l.path FROM catalog_files f
-            JOIN catalog_paths p USING(library_id,asset_id,content_hash,role)
-            JOIN catalog_assets a ON a.library_id=p.library_id AND a.id=p.asset_id
-            JOIN catalog_asset_locations l ON l.library_id=p.library_id AND l.asset_id=p.asset_id
-            WHERE f.library_id=?1 AND f.content_hash=?2 AND f.holder='keeps-nas' AND f.availability='online' AND a.trashed=0
-            ORDER BY l.path,p.path")?;
-        let rows = statement.query_map(params![library, input.sha256], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, file, location) = row?;
-            let file = FsPath::new(&file);
-            let metadata = match std::fs::symlink_metadata(file) {
-                Ok(metadata) => metadata,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err).with_context(|| format!("inspect duplicate {file:?}")),
-            };
-            if metadata.is_file()
-                && metadata.len() == input.size
-                && FsPath::new(&location).try_exists()?
-                && Some(&file_digest(jobs, library, file)?) == input.sha256.as_ref()
-            {
-                matched.insert(id, location);
-            }
-        }
-    }
-    ensure!(
-        matched.len() <= 1,
-        conflict("匹配到多个已登记的照片，请核对后重试")
-    );
-    if matched
-        .values()
-        .any(|location| FsPath::new(location).parent() == Some(destination))
+    let mut query = db.prepare_cached("SELECT DISTINCT a.id,l.path FROM catalog_files f
+        JOIN catalog_paths p USING(library_id,asset_id,content_hash,role)
+        JOIN catalog_assets a ON a.library_id=p.library_id AND a.id=p.asset_id
+        JOIN catalog_asset_locations l ON l.library_id=p.library_id AND l.asset_id=p.asset_id
+        WHERE f.library_id=? AND f.content_hash=? AND f.holder='keeps-nas' AND f.availability='online' AND a.trashed=0")?;
+    for input in inputs
+        .iter()
+        .filter(|f| !f.relative_path.to_ascii_lowercase().ends_with(".xmp"))
     {
-        return Ok(None);
-    }
-    Ok(matched.into_values().min())
-}
-
-async fn match_handler(
-    State(state): State<Arc<AppState>>,
-    Path((library, id, file)): Path<(String, String, String)>,
-    Json(body): Json<MatchGroup>,
-) -> Result<Json<Value>, ApiError> {
-    let batch = tokio::task::spawn_blocking(move || -> Result<Batch> {
-        let _guard = state.jobs.import_mutation.lock().unwrap();
-        let batch = match_group(
-            &state.jobs,
-            (&state.store, body.photo_id),
-            &library,
-            &id,
-            &file,
-            body.files,
-        )?;
-        let worker: Option<String> = state.store.lock()?.query_row(
-            "SELECT worker_id FROM import_compute_leases WHERE library_id=? AND batch_id=? LIMIT 1",
-            params![library, batch.id], |row| row.get(0)).optional()?;
-        if let Some(worker) = worker {
-            reserve_compute(&state, &library, &batch, &worker)?;
+        for row in query.query_map(params![library, input.sha256], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })? {
+            let (asset, location) = row?;
+            candidates.insert(asset, location);
         }
-        Ok(batch)
-    })
-    .await
-    .map_err(anyhow::Error::from)??;
-    Ok(Json(
-        serde_json::to_value(batch).map_err(anyhow::Error::from)?,
-    ))
+    }
+    let mut check = DuplicateCheck::default();
+    let mut verified = None;
+    for (asset, location) in candidates {
+        let path = FsPath::new(&location);
+        if retained_group_matches(jobs, &db, library, &asset, path, inputs)? {
+            ensure!(
+                verified.is_none(),
+                conflict("匹配到多个已登记的照片，请核对后重试")
+            );
+            verified = Some(location);
+        } else if path.parent() != Some(destination) {
+            check.unverified_assets.push(asset);
+        }
+    }
+    check.path = verified.filter(|path| FsPath::new(path).parent() != Some(destination));
+    Ok(check)
 }
 
 fn resume_pipeline(state: &AppState, library: &str, id: &str) -> Result<()> {
@@ -1146,6 +755,7 @@ fn resume_pipeline(state: &AppState, library: &str, id: &str) -> Result<()> {
     let paths: Vec<_> = batch
         .files
         .iter()
+        .filter(|file| file.published)
         .map(|file| {
             file.duplicate_path.clone().unwrap_or_else(|| {
                 FsPath::new(&batch.target_path)
@@ -1172,31 +782,58 @@ fn resume_pipeline(state: &AppState, library: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn reserve_compute(state: &AppState, library: &str, batch: &Batch, worker: &str) -> Result<()> {
-    ensure!(
-        !worker.is_empty() && worker.len() <= 128,
-        invalid("invalid workerID")
-    );
-    let mut db = state.store.lock()?;
+fn reserve_compute(
+    store: &Store,
+    library: &str,
+    batch: &Batch,
+    worker: Option<&str>,
+) -> Result<()> {
+    let mut db = store.lock()?;
     let tx = db.transaction()?;
+    let lease: Option<(String, i64)> = tx.query_row(
+        "SELECT worker_id,max(expires_at) FROM import_compute_leases WHERE library_id=? AND batch_id=? GROUP BY worker_id",
+        params![library,batch.id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let (owner, expires_at) = match worker {
+        Some(worker) => {
+            ensure!(
+                !worker.is_empty() && worker.len() <= 128,
+                invalid("invalid workerID")
+            );
+            ensure!(
+                lease.as_ref().is_none_or(|(owner, _)| owner == worker),
+                conflict("import compute owner changed")
+            );
+            let expires = tx.query_row(
+                "SELECT unixepoch()+?",
+                [crate::remote_worker::IMPORT_LEASE],
+                |row| row.get(0),
+            )?;
+            (worker.to_owned(), expires)
+        }
+        None => match lease {
+            Some(lease) => lease,
+            None => return Ok(()),
+        },
+    };
+    tx.execute(
+        "DELETE FROM import_compute_leases WHERE library_id=? AND batch_id=?",
+        params![library, batch.id],
+    )?;
+    let root = FsPath::new(&batch.target_path);
     for file in batch
         .files
         .iter()
-        .filter(|file| file.duplicate_path.is_none())
+        .filter(|f| f.duplicate_path.is_none() && crate::media::is_photo(FsPath::new(&f.file_name)))
     {
-        if !crate::media::is_photo(FsPath::new(&file.file_name)) {
-            continue;
-        }
-        let path = FsPath::new(&batch.target_path)
-            .join(&file.file_name)
-            .to_string_lossy()
-            .into_owned();
-        let owner: Option<String> = tx.query_row("SELECT worker_id FROM import_compute_leases WHERE library_id=? AND batch_id=? AND path=?",params![library,batch.id,path], |r|r.get(0)).optional()?;
-        ensure!(
-            owner.as_deref().is_none_or(|owner| owner == worker),
-            conflict("import compute owner changed")
-        );
-        tx.execute("INSERT INTO import_compute_leases VALUES(?,?,?,?,unixepoch()+?) ON CONFLICT(library_id,batch_id,path) DO UPDATE SET expires_at=excluded.expires_at",params![library,batch.id,path,worker,crate::remote_worker::IMPORT_LEASE])?;
+        let path = if file.awaiting_plan {
+            staging(root, &batch.id, &file.input.id)
+        } else {
+            root.join(&file.file_name)
+        };
+        tx.execute(
+            "INSERT INTO import_compute_leases VALUES(?,?,?,?,?) ON CONFLICT(library_id,batch_id,path) DO NOTHING",
+            params![library, batch.id, path.to_string_lossy(), owner, expires_at],
+        )?;
     }
     tx.commit()?;
     Ok(())
@@ -1208,11 +845,17 @@ async fn compute_heartbeat(
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(
         tokio::task::spawn_blocking(move || -> Result<Value> {
-            let batch = load(&state.jobs.db.lock().unwrap(), &library, &id)?;
-            let worker = body["workerID"]
-                .as_str()
-                .ok_or_else(|| invalid("workerID required"))?;
-            reserve_compute(&state, &library, &batch, worker)?;
+            let worker = body["workerID"].as_str().ok_or_else(|| invalid("workerID required"))?;
+            ensure!(!worker.is_empty() && worker.len() <= 128, invalid("invalid workerID"));
+            let batch_id = uuid(&id)?;
+            let count = state.store.lock()?.execute(
+                "UPDATE import_compute_leases SET expires_at=unixepoch()+? WHERE library_id=? AND batch_id=? AND worker_id=?",
+                params![crate::remote_worker::IMPORT_LEASE, library, batch_id, worker])?;
+            if count == 0 {
+                let _guard = state.jobs.import_mutation.lock().unwrap();
+                let batch = load(&state.jobs.db.lock().unwrap(), &library, &batch_id)?;
+                reserve_compute(&state.store, &library, &batch, Some(worker))?;
+            }
             Ok(json!({"leaseSeconds":crate::remote_worker::IMPORT_LEASE}))
         })
         .await
@@ -1240,10 +883,6 @@ async fn upload(
             .find(|f| f.input.id == fid)
             .cloned()
             .ok_or_else(|| invalid("file not found"))?;
-        ensure!(
-            !batch.deduplicate || file.matched || file.uploaded,
-            conflict("match the photo group before uploading")
-        );
         let destination = target(&jobs, &lib, &batch.target_path)?;
         Ok((batch, file, destination))
     })
@@ -1258,14 +897,8 @@ async fn upload(
         }
         return Ok(Json(json!({"uploaded":true})));
     }
-    let extension = FsPath::new(&file.file_name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_owned();
     let temporary = tempfile::Builder::new()
         .prefix(".keeps-import-")
-        .suffix(&format!(".{extension}"))
         .tempfile_in(&destination)
         .map_err(anyhow::Error::from)?;
     let mut writer = tokio::fs::File::from_std(temporary.reopen().map_err(anyhow::Error::from)?);
@@ -1299,18 +932,6 @@ async fn upload(
     writer.sync_all().await.map_err(anyhow::Error::from)?;
     drop(writer);
     tokio::task::spawn_blocking(move || -> Result<()> {
-        ensure!(
-            crate::media::sha256_file(temporary.path())? == received_sha256,
-            invalid("uploaded file failed disk SHA256 verification")
-        );
-        let source_identity_tags = match crate::native_metadata::import_identity_tags(temporary.path()) {
-            Ok(tags) => tags,
-            Err(error) if !extension.eq_ignore_ascii_case("xmp") => {
-                tracing::debug!(name = file.file_name, error = %format!("{error:#}"), "Import source identity probe could not decode media");
-                Default::default()
-            }
-            Err(error) => return Err(error),
-        };
         let _import = state.jobs.import_mutation.lock().unwrap();
         let destination = target(&state.jobs, &library, &batch.target_path)?;
         let db = state.jobs.db.lock().unwrap();
@@ -1348,7 +969,7 @@ async fn upload(
         drop(temporary);
         item.digest_stamp = Some(DigestStamp::read(&output)?);
         item.received_sha256 = Some(received_sha256);
-        item.source_identity_tags = source_identity_tags;
+        item.identity_pending = true;
         item.uploaded = true;
         save(&db, &library, &current)?;
         Ok(())
@@ -1370,11 +991,10 @@ struct FinishQuery {
     asynchronous: bool,
 }
 
-fn status(jobs: &Jobs, library: &str, id: &str) -> Result<Value> {
-    let batch = load(&jobs.db.lock().unwrap(), library, id)?;
+fn publication_status(jobs: &Jobs, batch: &Batch) -> Result<Value> {
     let status = if batch.finished {
         "finished"
-    } else if batch.finish_error.is_some() {
+    } else if batch.finish_requested && batch.finish_error.is_some() {
         "failed"
     } else if batch.finish_requested {
         "publishing"
@@ -1393,16 +1013,36 @@ fn status(jobs: &Jobs, library: &str, id: &str) -> Result<Value> {
 }
 
 fn pipeline_status(state: &AppState, library: &str, id: &str) -> Result<Value> {
-    let mut response = status(&state.jobs, library, id)?;
     let batch = load(&state.jobs.db.lock().unwrap(), library, id)?;
+    let mut response = publication_status(&state.jobs, &batch)?;
+    response["plannedFiles"] = json!(
+        batch
+            .files
+            .iter()
+            .filter(|f| !planning::needs_plan(&batch, f))
+            .count()
+    );
     if batch.files.iter().any(|file| file.repair.is_some()) {
         if batch.finish_error.is_none() {
             response["status"] = json!("repairing");
         }
         return Ok(response);
     }
+    if !batch.finished {
+        let groups = batch
+            .files
+            .iter()
+            .filter(|f| f.duplicate_path.is_none())
+            .map(|f| group(&f.input).map(|g| g.0))
+            .collect::<Result<HashSet<_>>>()?;
+        response["indexTotal"] = json!(groups.len());
+        response["thumbnailTotal"] = json!(groups.len());
+        response["indexedFiles"] = json!(0);
+        response["thumbnailCompleted"] = json!(0);
+        return Ok(response);
+    }
     let db = state.store.read()?;
-    let paths: Vec<String> = batch
+    let paths: HashSet<String> = batch
         .files
         .iter()
         .filter(|f| f.duplicate_path.is_none())
@@ -1443,7 +1083,7 @@ fn pipeline_status(state: &AppState, library: &str, id: &str) -> Result<Value> {
             }
         }
     }
-    let expired: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM import_compute_leases WHERE library_id=?1 AND batch_id=?2 AND expires_at<=unixepoch())", params![library,id], |r| r.get(0))?;
+    let expired: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM import_compute_leases WHERE library_id=?1 AND batch_id=?2 AND expires_at<=unixepoch())", params![library,batch.id], |r| r.get(0))?;
     if expired
         && (indexed < paths.len() || ready_assets.len() < assets.len())
         && media_error.is_none()
@@ -1539,31 +1179,24 @@ async fn finish(
     Path((library, id)): Path<(String, String)>,
     Query(query): Query<FinishQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let retry_state = state.clone();
-    let retry_library = library.clone();
-    let retry_id = id.clone();
+    let submit_state = state.clone();
+    let lib = library.clone();
+    let batch_id = id.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let _import = retry_state.jobs.import_mutation.lock().unwrap();
-        if pipeline_status(&retry_state, &retry_library, &retry_id)?["status"] == "failed" {
-            resume_pipeline(&retry_state, &retry_library, &retry_id)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(anyhow::Error::from)??;
-    let (jobs, lib, batch_id) = (state.jobs.clone(), library.clone(), id.clone());
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let _import = jobs.import_mutation.lock().unwrap();
-        let db = jobs.db.lock().unwrap();
-        let mut batch = load(&db, &lib, &batch_id)?;
+        let jobs = &submit_state.jobs;
+        let _guard = jobs.import_mutation.lock().unwrap();
+        let mut batch = load(&jobs.db.lock().unwrap(), &lib, &batch_id)?;
         ensure!(
             batch.files.iter().all(|file| file.uploaded),
             conflict("upload all files before finishing import")
         );
-        if !batch.finished && (!batch.finish_requested || batch.finish_error.is_some()) {
+        if batch.finish_error.is_some() || !batch.group_jobs.is_empty() {
+            resume_pipeline(&submit_state, &lib, &batch_id)?;
+            batch = load(&jobs.db.lock().unwrap(), &lib, &batch_id)?;
+        }
+        if !batch.finished && !batch.finish_requested {
             batch.finish_requested = true;
-            batch.finish_error = None;
-            save(&db, &lib, &batch)?;
+            save(&jobs.db.lock().unwrap(), &lib, &batch)?;
         }
         Ok(())
     })
@@ -1583,7 +1216,7 @@ async fn finish(
 }
 
 pub fn interrupt_pending(jobs: &Jobs) -> Result<()> {
-    jobs.db.lock().unwrap().execute("UPDATE imports SET manifest=json_set(manifest,'$.finishError','服务已重启，导入已中断；请在客户端手动继续导入。') WHERE json_extract(manifest,'$.finished')=0 AND json_extract(manifest,'$.finishError') IS NULL AND NOT EXISTS(SELECT 1 FROM json_each(manifest,'$.files') WHERE json_extract(value,'$.repair') IS NOT NULL)", [])?;
+    jobs.db.lock().unwrap().execute("UPDATE imports SET manifest=json_set(manifest,'$.finishError','服务已重启，导入已中断；请在客户端手动继续导入。') WHERE json_extract(manifest,'$.finished')=0 AND json_extract(manifest,'$.finishRequested')=1 AND json_extract(manifest,'$.finishError') IS NULL AND NOT EXISTS(SELECT 1 FROM json_each(manifest,'$.files') WHERE json_extract(value,'$.repair') IS NOT NULL)", [])?;
     Ok(())
 }
 
@@ -1596,7 +1229,7 @@ pub fn run(
     while !stop.load(Ordering::Relaxed) {
         let pending = {
             let db = jobs.db.lock().unwrap();
-            let mut query = db.prepare("SELECT library_id,id FROM imports WHERE json_extract(manifest,'$.finished')=0 AND EXISTS(SELECT 1 FROM json_each(manifest,'$.files') WHERE json_extract(value,'$.uploaded')=1) AND json_extract(manifest,'$.finishError') IS NULL")?;
+            let mut query = db.prepare("SELECT library_id,id FROM imports WHERE json_extract(manifest,'$.finished')=0 AND (json_extract(manifest,'$.finishRequested')=1 OR EXISTS(SELECT 1 FROM json_each(manifest,'$.files') WHERE json_extract(value,'$.repair') IS NOT NULL)) AND json_extract(manifest,'$.finishError') IS NULL")?;
             query
                 .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -1639,7 +1272,7 @@ fn execute_finish(
     id: &str,
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Value> {
-    let result = finish_batch(jobs, Some(store), library, id, stop);
+    let result = finish_batch(jobs, store, library, id, stop);
     if let Err(error) = &result {
         let db = jobs.db.lock().unwrap();
         let mut batch = load(&db, library, id)?;
@@ -1701,6 +1334,12 @@ fn publish_checkpoint(
     Ok(())
 }
 
+fn sync_staging_directory(root: &FsPath) -> Result<()> {
+    std::fs::File::open(root)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("同步导入暂存目录 {}", root.display()))
+}
+
 fn finalize_publications(jobs: &Jobs, library: &str, batch: &Batch, files: &[&File]) -> Result<()> {
     let mut receipts = Vec::new();
     for file in files {
@@ -1718,6 +1357,7 @@ fn finalize_publications(jobs: &Jobs, library: &str, batch: &Batch, files: &[&Fi
             DigestStamp::read(&destination)?,
         ));
     }
+    sync_staging_directory(FsPath::new(&batch.target_path))?;
     let mut db = jobs.db.lock().unwrap();
     let tx = db.transaction()?;
     let mut latest = load(&tx, library, &batch.id)?;
@@ -1745,7 +1385,15 @@ fn require_import_directory(
     library: &str,
     asset: &str,
     target: &FsPath,
+    file: &File,
 ) -> Result<()> {
+    if file
+        .unverified_duplicate_assets
+        .iter()
+        .any(|id| id == asset)
+    {
+        return Ok(());
+    }
     let canonical: Option<String> = db
         .query_row(
             "SELECT directory FROM catalog_asset_directories WHERE library_id=? AND asset_id=?",
@@ -1760,6 +1408,34 @@ fn require_import_directory(
         );
     }
     Ok(())
+}
+
+fn import_file_identity<'a>(
+    file: &File,
+    path: &FsPath,
+    sidecar_at: impl Fn(&FsPath) -> Option<&'a File>,
+) -> Value {
+    let mut tags = file.source_identity_tags.clone();
+    for candidate in crate::media::sidecar_candidates(path) {
+        let Some(sidecar) = sidecar_at(&candidate) else {
+            continue;
+        };
+        for (key, value) in &sidecar.source_identity_tags {
+            tags.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        if candidate == crate::identity::sidecar_path(path)
+            && let Some(id) =
+                crate::media::source_identity(&Value::Object(sidecar.source_identity_tags.clone()))
+                    ["photoID"]
+                    .as_str()
+        {
+            tags.insert(
+                "XMP:Identifier".into(),
+                json!(format!("https://keeps.photos/photo/{id}")),
+            );
+        }
+    }
+    crate::media::source_identity(&Value::Object(tags))
 }
 
 fn verify_group_locations(
@@ -1797,7 +1473,7 @@ fn verify_group_locations(
             if let Some(asset) =
                 crate::catalog::identified_photo(&catalog, library, &Value::Null, Some(id), None)?
             {
-                require_import_directory(&catalog, library, &asset, target)?;
+                require_import_directory(&catalog, library, &asset, target, anchor)?;
             }
         }
         let media = files
@@ -1809,29 +1485,11 @@ fn verify_group_locations(
         let sidecar_only = media.clone().next().is_none();
         for file in media.chain(sidecars.clone().filter(|_| sidecar_only)) {
             let path = FsPath::new(&file.file_name);
-            let mut tags = file.source_identity_tags.clone();
-            for candidate in crate::media::sidecar_candidates(path) {
-                if let Some(sidecar) = sidecars
+            let identity = import_file_identity(file, path, |candidate| {
+                sidecars
                     .clone()
                     .find(|sidecar| FsPath::new(&sidecar.file_name) == candidate)
-                {
-                    for (key, value) in &sidecar.source_identity_tags {
-                        tags.entry(key.clone()).or_insert_with(|| value.clone());
-                    }
-                    if candidate == crate::identity::sidecar_path(path)
-                        && let Some(id) = crate::media::source_identity(&Value::Object(
-                            sidecar.source_identity_tags.clone(),
-                        ))["photoID"]
-                            .as_str()
-                    {
-                        tags.insert(
-                            "XMP:Identifier".to_string(),
-                            json!(format!("https://keeps.photos/photo/{id}")),
-                        );
-                    }
-                }
-            }
-            let identity = crate::media::source_identity(&Value::Object(tags));
+            });
             let root = identity["photoID"].as_str();
             if let Some(id) = root {
                 roots.insert(id.to_owned());
@@ -1846,7 +1504,7 @@ fn verify_group_locations(
             if let Some(asset) =
                 crate::catalog::identified_photo(&catalog, library, &identity, root, None)?
             {
-                require_import_directory(&catalog, library, &asset, target)?;
+                require_import_directory(&catalog, library, &asset, target, file)?;
             }
         }
         ensure!(
@@ -1863,7 +1521,7 @@ fn verify_group_locations(
 
 fn finish_batch(
     jobs: &Jobs,
-    store: Option<&crate::store::Store>,
+    store: &Store,
     library: &str,
     id: &str,
     stop: Option<&std::sync::atomic::AtomicBool>,
@@ -1874,10 +1532,20 @@ fn finish_batch(
     if batch.files.iter().any(|file| file.repair.is_some()) {
         return Ok(json!({"status":"repairing"}));
     }
+    if !batch.finish_requested && !batch.finished {
+        return Ok(json!({"status":"uploading"}));
+    }
     if let Some(job_id) = batch.job_id {
         return Ok(json!({"job":jobs.job(&job_id)?}));
     }
     let destination = target(jobs, library, &batch.target_path)?;
+    ensure!(
+        batch.files.iter().all(|f| f.uploaded),
+        conflict("upload all files before finishing import")
+    );
+    let mut batch = batch;
+    planning::probe_staged_files(jobs, library, &destination, &mut batch)?;
+    plan_batch(jobs, store, library, &destination, &mut batch)?;
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (index, file) in batch
         .files
@@ -1893,17 +1561,19 @@ fn finish_batch(
         );
         groups.entry(key).or_default().push(index);
     }
-    let eligible: HashSet<usize> = groups
-        .iter()
-        .filter(|(key, indices)| {
-            !batch.group_jobs.contains_key(*key) && indices.iter().all(|i| batch.files[*i].uploaded)
-        })
-        .flat_map(|(_, indices)| indices)
-        .copied()
-        .collect();
-    if let Some(store) = store {
-        verify_group_locations(jobs, store, library, &batch, &groups, &eligible)?;
+    groups.retain(|key, indices| {
+        !batch.group_jobs.contains_key(key)
+            || indices
+                .iter()
+                .any(|&i| !batch.files[i].published || batch.files[i].publication_pending)
+    });
+    if batch.group_jobs.keys().any(|key| groups.contains_key(key)) {
+        // The new publication checkpoint must survive a restart with the old index job invalidated.
+        batch.group_jobs.retain(|key, _| !groups.contains_key(key));
+        save(&jobs.db.lock().unwrap(), library, &batch)?;
     }
+    let eligible: HashSet<usize> = groups.values().flatten().copied().collect();
+    verify_group_locations(jobs, store, library, &batch, &groups, &eligible)?;
     let folder = jobs
         .folders()?
         .into_iter()
@@ -1930,16 +1600,9 @@ fn finish_batch(
         .filter(|(i, item)| eligible.contains(i) && item.skipped)
         .map(|(_, item)| item)
     {
-        let path = destination.join(&item.file_name);
-        let metadata = std::fs::symlink_metadata(&path)
-            .map_err(|error| conflict(format!("deduplicated file is unavailable: {error:#}")))?;
-        ensure!(
-            metadata.is_file()
-                && metadata.len() == item.input.size
-                && Some(crate::media::sha256_file(&path)?) == item.received_sha256,
-            conflict("deduplicated file changed before import finished")
-        );
+        planning::verify_existing(jobs, library, &destination.join(&item.file_name), item)?;
     }
+    planning::remove_skipped_staging(jobs, store, library, &batch, &destination)?;
     {
         let mut current = load(&jobs.db.lock().unwrap(), library, id)?;
         // Discover a late collision before exposing any sidecar from this batch.
@@ -2029,9 +1692,6 @@ fn finish_batch(
         publish_checkpoint(jobs, library, &current, &mut checkpoint)?;
     }
     for (key, indices) in groups {
-        if !indices.iter().all(|i| eligible.contains(i)) || batch.group_jobs.contains_key(&key) {
-            continue;
-        }
         let original = indices
             .iter()
             .map(|i| &batch.files[*i])
@@ -2091,7 +1751,7 @@ pub(crate) fn group_pending_publication(
         for file in batch
             .files
             .iter()
-            .filter(|file| !file.published || file.publication_pending)
+            .filter(|file| !file.awaiting_plan && (!file.published || file.publication_pending))
         {
             let path = FsPath::new(&batch.target_path).join(&file.file_name);
             if groups.contains(&(
@@ -2134,6 +1794,11 @@ fn same_file(first: &FsPath, second: &FsPath) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status(jobs: &Jobs, library: &str, id: &str) -> Result<Value> {
+        let batch = load(&jobs.db.lock().unwrap(), library, id)?;
+        publication_status(jobs, &batch)
+    }
 
     fn fixture_catalog(jobs: &Jobs) -> Store {
         let db = jobs.db.lock().unwrap();
@@ -2184,6 +1849,126 @@ mod tests {
         }
     }
 
+    fn stage_fixture(batch: &mut Batch, index: usize, bytes: &[u8]) -> Result<()> {
+        let file = &mut batch.files[index];
+        assert_eq!(file.input.size, bytes.len() as u64);
+        let path = staging(FsPath::new(&batch.target_path), &batch.id, &file.input.id);
+        std::fs::write(&path, bytes)?;
+        file.received_sha256 = Some(crate::media::sha256_file(&path)?);
+        file.digest_stamp = Some(DigestStamp::read(&path)?);
+        file.uploaded = true;
+        Ok(())
+    }
+
+    fn finish_fixture(jobs: &Jobs, store: &Store, batch: &mut Batch) -> Result<Batch> {
+        batch.finish_requested = true;
+        save(&jobs.db.lock().unwrap(), "lib", batch)?;
+        execute_finish(jobs, store, "lib", &batch.id, None)?;
+        load(&jobs.db.lock().unwrap(), "lib", &batch.id)
+    }
+
+    fn stage_and_finish(jobs: &Jobs, mut batch: Batch, contents: &[&[u8]]) -> Result<Batch> {
+        assert_eq!(batch.files.len(), contents.len());
+        for (index, bytes) in contents.iter().enumerate() {
+            stage_fixture(&mut batch, index, bytes)?;
+        }
+        finish_fixture(jobs, &fixture_catalog(jobs), &mut batch)
+    }
+
+    fn fixture_state(root: &FsPath) -> Result<Arc<AppState>> {
+        let photos = root.join("photos");
+        std::fs::create_dir(&photos)?;
+        let keeps = root.join("keeps");
+        let state = Arc::new(AppState {
+            previews: Arc::new(crate::previews::PreviewStorage::new(
+                &keeps,
+                Some(&photos),
+                "http://localhost",
+                "test",
+            )?),
+            store: Arc::new(Store::open(&keeps.join("db/catalog.sqlite"), true)?),
+            jobs: Arc::new(Jobs::open(&keeps.join("db/jobs.sqlite"), &photos)?),
+            access_token: String::new(),
+            library_id: "lib".into(),
+            original_root_names: Default::default(),
+        });
+        state.jobs.add_folder("lib", ".")?;
+        Ok(state)
+    }
+
+    fn xmp_with_id(id: uuid::Uuid) -> String {
+        format!(
+            r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/"><rdf:Description rdf:about=""><xmp:Identifier><rdf:Bag><rdf:li>https://keeps.photos/photo/{id}</rdf:li></rdf:Bag></xmp:Identifier></rdf:Description></rdf:RDF>"#
+        )
+    }
+
+    #[tokio::test]
+    async fn staged_xmp_identity_conflict_in_group_33_leaves_no_claims_or_name_reservations()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = fixture_state(dir.path())?;
+        let mut contents: BTreeMap<String, String> = (0..32)
+            .map(|n| (format!("card/{n:02}.jpg"), format!("source{n:02}")))
+            .collect();
+        contents.insert("card/img.jpg".into(), "original".into());
+        contents.insert("card/img.xmp".into(), xmp_with_id(uuid::Uuid::new_v4()));
+        contents.insert("card/img.jpg.xmp".into(), xmp_with_id(uuid::Uuid::new_v4()));
+        let paths = contents.keys().map(String::as_str).collect::<Vec<_>>();
+        let mut input = structure_input(state.jobs.root(), &paths, true);
+        for file in &mut input.files {
+            file.size = contents[&file.relative_path].len() as u64;
+            file.sha256 = None;
+        }
+        let batch = prepare(&state.jobs, "lib", input)?;
+        for file in &batch.files {
+            let data = contents.remove(&file.input.relative_path).unwrap();
+            assert!(
+                upload(
+                    State(state.clone()),
+                    Path(("lib".into(), batch.id.clone(), file.input.id.clone())),
+                    axum::http::HeaderMap::new(),
+                    Body::from(data),
+                )
+                .await
+                .is_ok()
+            );
+        }
+        assert!(
+            finish(
+                State(state.clone()),
+                Path(("lib".into(), batch.id.clone())),
+                Query(FinishQuery {
+                    asynchronous: false
+                })
+            )
+            .await
+            .is_err()
+        );
+        let failed = pipeline_status(&state, "lib", &batch.id)?;
+        assert_eq!(failed["status"], "failed");
+        let message = failed["error"].as_str().unwrap();
+        assert!(
+            message.contains("这组照片的 XMP 含有不同的照片身份"),
+            "{message}"
+        );
+        assert!(message.contains("card/img"), "{message}");
+        assert!(!state.jobs.root().join("card").exists());
+        assert!(state.jobs.jobs(10)?.is_empty());
+        let db = state.jobs.db.lock().unwrap();
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM import_match_claims WHERE batch_id=?",
+            [&batch.id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 0);
+        let saved = load(&db, "lib", &batch.id)?;
+        assert!(saved.files.iter().all(|f| f.awaiting_plan
+            && !f.matched
+            && !f.published
+            && f.file_name == f.input.relative_path));
+        Ok(())
+    }
+
     #[test]
     fn active_match_claim_persists_across_batches_and_resolves_after_indexing() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2191,58 +1976,170 @@ mod tests {
         std::fs::create_dir(&originals)?;
         let jobs_path = dir.path().join("jobs.sqlite");
         let jobs = Jobs::open(&jobs_path, &originals)?;
-        let store = crate::store::Store::open(&dir.path().join("catalog.sqlite"), true)?;
+        let store = fixture_catalog(&jobs);
         jobs.add_folder("lib", ".")?;
-        let first = prepare(
-            &jobs,
-            &fixture_catalog(&jobs),
-            "lib",
-            structure_input(jobs.root(), &["first/photo.jpg"], true),
-        )?;
-        let second = prepare(
-            &jobs,
-            &fixture_catalog(&jobs),
-            "lib",
-            structure_input(jobs.root(), &["second/photo.jpg"], true),
-        )?;
-        let mut third_input = structure_input(jobs.root(), &["third/photo.jpg"], true);
-        third_input.files[0].sha256 = None;
-        let third = prepare(&jobs, &fixture_catalog(&jobs), "lib", third_input)?;
-        let hash = format!("{:x}", Sha256::digest(b"original"));
         let identity = uuid::Uuid::new_v4();
-        let match_file = |jobs: &Jobs, batch: &Batch, sha256: &str, id| {
-            let mut input = batch.files[0].input.clone();
-            input.sha256 = Some(sha256.to_owned());
-            match_group(
-                jobs,
-                (&store, id),
-                "lib",
-                &batch.id,
-                &input.id.clone(),
-                vec![input],
-            )
+        let sidecar = xmp_with_id(identity);
+        let make_batch = |name: &str, bytes: &[u8], photo_id: uuid::Uuid| -> Result<Batch> {
+            let sidecar = xmp_with_id(photo_id);
+            let mut input = structure_input(
+                jobs.root(),
+                &[
+                    &format!("{name}/photo.jpg"),
+                    &format!("{name}/photo.jpg.xmp"),
+                ],
+                true,
+            );
+            input.files[0].sha256 = None;
+            input.files[1].size = sidecar.len() as u64;
+            input.files[1].sha256 = None;
+            let mut batch = prepare(&jobs, "lib", input)?;
+            stage_fixture(&mut batch, 0, bytes)?;
+            stage_fixture(&mut batch, 1, sidecar.as_bytes())?;
+            batch.files[1].source_identity_tags.insert(
+                "XMP:Identifier".into(),
+                json!([format!("https://keeps.photos/photo/{photo_id}")]),
+            );
+            Ok(batch)
         };
-        assert!(!match_file(&jobs, &first, &hash, Some(identity))?.files[0].skipped);
+        let mut first = make_batch("first", b"original", identity)?;
+        let mut second = make_batch("second", b"original", uuid::Uuid::new_v4())?;
+        let mut third = make_batch("third", b"distinct", identity)?;
+        finish_fixture(&jobs, &store, &mut first)?;
         drop(jobs);
         let jobs = Jobs::open(&jobs_path, &originals)?;
-        for (batch, digest, id) in [
-            (&second, hash.clone(), None),
-            (&third, "f".repeat(64), Some(identity)),
-        ] {
-            let err = match_file(&jobs, batch, &digest, id).unwrap_err();
-            assert!(err.to_string().contains("正在处理同一张照片"), "{err:#}");
+        for batch in [&mut second, &mut third] {
+            let err = finish_fixture(&jobs, &store, batch).unwrap_err();
+            assert!(format!("{err:#}").contains("正在处理同一张照片"), "{err:#}");
         }
         let first_path = jobs.root().join("first/photo.jpg");
-        std::fs::create_dir(first_path.parent().unwrap())?;
-        std::fs::write(&first_path, b"original")?;
         let text = first_path.to_str().unwrap();
+        let hash = crate::media::sha256_file(&first_path)?;
         store.ingest_original("lib", text,
             &json!({"contentHash":hash,"sizeBytes":8,"role":"jpeg_original"}),
             &json!({"photoID":identity,"originalFilename":"photo.jpg","contentFingerprint":hash,"metadataFingerprint":"test","rating":0,"flagState":"unflagged","tags":[],"createdAt":"2024-01-01T00:00:00Z","updatedAt":"2024-01-01T00:00:00Z"}))?;
         jobs.complete_file_publication("lib", text, &hash)?;
-        let matched = match_file(&jobs, &second, &hash, None)?;
-        assert_eq!(matched.files[0].duplicate_path.as_deref(), Some(text));
-        assert!(matched.files[0].skipped);
+        let reused = finish_fixture(&jobs, &store, &mut second)?;
+        assert!(
+            reused
+                .files
+                .iter()
+                .all(|file| file.skipped && file.duplicate_path.as_deref() == Some(text))
+        );
+        assert!(
+            reused
+                .files
+                .iter()
+                .all(|file| !staging(jobs.root(), &second.id, &file.input.id).exists())
+        );
+        let retained = finish_fixture(&jobs, &store, &mut third)?;
+        assert!(
+            retained
+                .files
+                .iter()
+                .all(|file| file.published && !file.skipped && file.duplicate_path.is_none())
+        );
+        assert_eq!(
+            std::fs::read(jobs.root().join("third/photo.jpg"))?,
+            b"distinct"
+        );
+        assert_eq!(
+            std::fs::read(jobs.root().join("third/photo.jpg.xmp"))?,
+            sidecar.as_bytes()
+        );
+        assert_eq!(std::fs::read(&first_path)?, b"original");
+        assert_eq!(
+            std::fs::read(first_path.with_extension("jpg.xmp"))?,
+            sidecar.as_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn identical_groups_in_one_batch_publish_distinct_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = fixture_state(dir.path())?;
+        let mut input = structure_input(state.jobs.root(), &["A/photo.CR3", "B/photo.CR3"], true);
+        input.preserve_structure = false;
+        let mut batch = prepare(&state.jobs, "lib", input)?;
+        for i in 0..2 {
+            stage_fixture(&mut batch, i, b"original")?;
+        }
+        let done = finish_fixture(&state.jobs, &state.store, &mut batch)?;
+        assert!(
+            done.finished
+                && done
+                    .files
+                    .iter()
+                    .all(|file| file.published && !file.skipped && file.duplicate_path.is_none())
+        );
+        assert_eq!(done.group_jobs.len(), 2);
+        for name in ["photo.CR3", "photo (1).CR3"] {
+            assert_eq!(std::fs::read(state.jobs.root().join(name))?, b"original");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_claim_is_reported_before_duplicate_file_is_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = fixture_state(dir.path())?;
+        let jobs = &state.jobs;
+        let path = jobs.root().join("existing.CR3");
+        std::fs::write(&path, b"original")?;
+        fixture_original(&state.store, &path);
+        let make = |name| prepare(jobs, "lib", structure_input(jobs.root(), &[name], true));
+        let mut owner = make("existing.CR3")?;
+        stage_fixture(&mut owner, 0, b"original")?;
+        let file = &owner.files[0];
+        let hash = file.received_sha256.as_deref().unwrap();
+        reserve_import_match(
+            &jobs.db.lock().unwrap(),
+            "lib",
+            &owner,
+            "existing",
+            "sha256",
+            hash,
+            file,
+        )?;
+        let mut batch = make("other/incoming.CR3")?;
+        stage_fixture(&mut batch, 0, b"original")?;
+        let error = finish_fixture(jobs, &state.store, &mut batch).unwrap_err();
+        assert!(format!("{error:#}").contains("正在处理同一张照片"));
+        let cached = || -> Result<bool> {
+            Ok(jobs.db.lock().unwrap().query_row(
+                "SELECT EXISTS(SELECT 1 FROM import_file_digests WHERE path=?)",
+                [path.to_str().unwrap()],
+                |r| r.get(0),
+            )?)
+        };
+        assert!(!cached()?);
+        jobs.complete_file_publication("lib", path.to_str().unwrap(), hash)?;
+        let done = finish_fixture(jobs, &state.store, &mut batch)?;
+        assert!(done.files[0].skipped && cached()?);
+        Ok(())
+    }
+
+    #[test]
+    fn skipped_cleanup_requires_directory_sync_even_when_links_are_gone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = fixture_state(dir.path())?;
+        let root = state.jobs.root().join("target");
+        std::fs::create_dir(&root)?;
+        let mut batch = prepare(
+            &state.jobs,
+            "lib",
+            structure_input(&root, &["one.CR3"], true),
+        )?;
+        stage_fixture(&mut batch, 0, b"original")?;
+        batch.files[0].skipped = true;
+        let staged = staging(&root, &batch.id, &batch.files[0].input.id);
+        std::fs::remove_file(staged)?;
+        std::fs::remove_dir(&root)?;
+        let error =
+            planning::remove_skipped_staging(&state.jobs, &state.store, "lib", &batch, &root)
+                .unwrap_err();
+        assert!(format!("{error:#}").contains("同步导入暂存目录"));
         Ok(())
     }
 
@@ -2256,10 +2153,10 @@ mod tests {
             let sidecar = format!("{name}.xmp");
             let batch = prepare(
                 &jobs,
-                &fixture_catalog(&jobs),
                 "lib",
                 structure_input(jobs.root(), &[&name, &sidecar, "clip.xmp"], false),
             )?;
+            let batch = stage_and_finish(&jobs, batch, &[b"original".as_slice(); 3])?;
             assert_eq!(batch.files.len(), 3);
             let stems: HashSet<_> = batch
                 .files
@@ -2267,6 +2164,12 @@ mod tests {
                 .map(|f| destination_stem(&f.file_name))
                 .collect();
             assert_eq!(stems.len(), 1);
+            assert!(
+                batch
+                    .files
+                    .iter()
+                    .all(|f| jobs.root().join(&f.file_name).is_file())
+            );
             assert_eq!(
                 group(&batch.files[0].input)?.0,
                 group(&batch.files[1].input)?.0
@@ -2275,7 +2178,6 @@ mod tests {
         assert!(
             prepare(
                 &jobs,
-                &fixture_catalog(&jobs),
                 "lib",
                 structure_input(jobs.root(), &["orphan.mp4.xmp"], false)
             )
@@ -2330,8 +2232,8 @@ mod tests {
         let mut input = structure_input(state.jobs.root(), &["clip.MP4"], false);
         input.files[0].size = bytes.len() as u64;
         input.files[0].sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
-        let batch = prepare(&state.jobs, &state.store, "lib", input)?;
-        reserve_compute(&state, "lib", &batch, "mac")?;
+        let batch = prepare(&state.jobs, "lib", input)?;
+        reserve_compute(&state.store, "lib", &batch, Some("mac"))?;
         let leases: i64 = state.store.lock()?.query_row(
             "SELECT count(*) FROM import_compute_leases",
             [],
@@ -2396,17 +2298,25 @@ mod tests {
     }
 
     #[test]
-    fn startup_interrupts_import_without_publishing_uploaded_files() {
+    fn startup_interrupts_requested_finish_and_keeps_uploads_resumable() {
         let dir = tempfile::tempdir().unwrap();
         let jobs = Jobs::open(&dir.path().join("jobs.sqlite"), dir.path()).unwrap();
         jobs.add_folder("lib", ".").unwrap();
         let batch = prepare(
             &jobs,
-            &fixture_catalog(&jobs),
             "lib",
             structure_input(jobs.root(), &["image.CR3"], false),
         )
         .unwrap();
+        interrupt_pending(&jobs).unwrap();
+        assert_eq!(
+            status(&jobs, "lib", &batch.id).unwrap()["status"],
+            "uploading"
+        );
+        let mut batch = batch;
+        stage_fixture(&mut batch, 0, b"original").unwrap();
+        batch.finish_requested = true;
+        save(&jobs.db.lock().unwrap(), "lib", &batch).unwrap();
         interrupt_pending(&jobs).unwrap();
         let interrupted = load(&jobs.db.lock().unwrap(), "lib", &batch.id).unwrap();
         assert!(interrupted.finish_error.unwrap().contains("手动"));
@@ -2443,19 +2353,14 @@ mod tests {
         jobs.add_folder("lib", ".").unwrap();
         let mut batch = prepare(
             &jobs,
-            &fixture_catalog(&jobs),
             "lib",
             structure_input(jobs.root(), &["image.CR3"], false),
         )
         .unwrap();
         let staged = staging(jobs.root(), &batch.id, &batch.files[0].input.id);
-        std::fs::write(&staged, b"original").unwrap();
-        let hash = crate::media::sha256_file(&staged).unwrap();
-        batch.files[0].uploaded = true;
-        batch.files[0].received_sha256 = Some(hash.clone());
-        batch.files[0].digest_stamp = Some(DigestStamp::read(&staged).unwrap());
-        save(&jobs.db.lock().unwrap(), "lib", &batch).unwrap();
-        finish_batch(&jobs, None, "lib", &batch.id, None).unwrap();
+        stage_fixture(&mut batch, 0, b"original").unwrap();
+        let hash = batch.files[0].received_sha256.clone().unwrap();
+        finish_fixture(&jobs, &fixture_catalog(&jobs), &mut batch).unwrap();
         let destination = jobs.root().join("image.CR3");
         assert!(!staged.exists());
         let stamp: String = jobs
@@ -2497,32 +2402,14 @@ mod tests {
             &["card/day/IMG.CR3", "card/day/IMG.CR3.xmp", "other/IMG.CR3"],
             true,
         );
-        let batch = prepare(&jobs, &fixture_catalog(&jobs), "lib", input.clone()).unwrap();
+        let batch = prepare(&jobs, "lib", input.clone()).unwrap();
         assert!(
             batch
                 .files
                 .iter()
                 .all(|file| !file.skipped && !file.matched)
         );
-        match_group(
-            &jobs,
-            (&store, None),
-            "lib",
-            &batch.id,
-            &input.files[0].id,
-            input.files[..2].to_vec(),
-        )
-        .unwrap();
-        match_group(
-            &jobs,
-            (&store, None),
-            "lib",
-            &batch.id,
-            &input.files[2].id,
-            input.files[2..].to_vec(),
-        )
-        .unwrap();
-        let batch = load(&jobs.db.lock().unwrap(), "lib", &batch.id).unwrap();
+        let batch = stage_and_finish(&jobs, batch, &[b"original".as_slice(); 3]).unwrap();
         assert_eq!(
             batch
                 .files
@@ -2539,23 +2426,23 @@ mod tests {
         let mut changed = input.clone();
         changed.preserve_structure = false;
         assert!(
-            prepare(&jobs, &fixture_catalog(&jobs), "lib", changed)
+            prepare(&jobs, "lib", changed)
                 .unwrap_err()
                 .to_string()
                 .contains("another manifest")
         );
         drop(jobs);
         let jobs = Jobs::open(&db, &root).unwrap();
-        let resumed = prepare(&jobs, &fixture_catalog(&jobs), "lib", input).unwrap();
+        let resumed = prepare(&jobs, "lib", input).unwrap();
         assert!(resumed.preserve_structure);
         assert_eq!(resumed.files[1].file_name, "card/day/IMG.CR3.xmp");
         let next = prepare(
             &jobs,
-            &fixture_catalog(&jobs),
             "lib",
             structure_input(jobs.root(), &["card/day/IMG.CR3", "other/IMG.CR3"], false),
         )
         .unwrap();
+        let next = stage_and_finish(&jobs, next, &[b"original".as_slice(); 2]).unwrap();
         assert_eq!(
             next.files
                 .iter()
@@ -2565,8 +2452,9 @@ mod tests {
         );
         let mut direct = structure_input(&jobs.root().join("card/day"), &["IMG.CR3"], false);
         direct.preserve_structure = false;
+        let direct = prepare(&jobs, "lib", direct).unwrap();
         assert_eq!(
-            prepare(&jobs, &fixture_catalog(&jobs), "lib", direct)
+            stage_and_finish(&jobs, direct, &[b"original"])
                 .unwrap()
                 .files[0]
                 .file_name,
@@ -2590,13 +2478,7 @@ mod tests {
             "#recycle/IMG.CR3",
         ] {
             assert!(
-                prepare(
-                    &jobs,
-                    &fixture_catalog(&jobs),
-                    "lib",
-                    structure_input(jobs.root(), &[path], false)
-                )
-                .is_err(),
+                prepare(&jobs, "lib", structure_input(jobs.root(), &[path], false)).is_err(),
                 "{path}"
             );
         }
@@ -2632,7 +2514,6 @@ mod tests {
         state.jobs.add_folder("lib", ".")?;
         let mut batch = prepare(
             &state.jobs,
-            &state.store,
             "lib",
             structure_input(
                 state.jobs.root(),
@@ -2746,7 +2627,6 @@ mod tests {
         state.jobs.add_folder("lib", ".").unwrap();
         let batch = prepare(
             &state.jobs,
-            &state.store,
             "lib",
             structure_input(
                 state.jobs.root(),
@@ -2769,7 +2649,10 @@ mod tests {
         }
         assert!(!root.join("card").exists());
         std::os::unix::fs::symlink(dir.path(), root.join("card")).unwrap();
-        assert!(finish_batch(&state.jobs, Some(&state.store), "lib", &batch.id, None).is_err());
+        let mut requested = load(&state.jobs.db.lock().unwrap(), "lib", &batch.id).unwrap();
+        requested.finish_requested = true;
+        save(&state.jobs.db.lock().unwrap(), "lib", &requested).unwrap();
+        assert!(finish_batch(&state.jobs, &state.store, "lib", &batch.id, None).is_err());
         std::fs::remove_file(root.join("card")).unwrap();
         assert!(!dir.path().join("day").exists());
         let Json(submitted) = finish(
@@ -2792,6 +2675,10 @@ mod tests {
         // Model both crash windows: a hard link before checkpoint, and a durable
         // checkpoint whose staging link has not yet been cleaned up.
         let mut checkpointed = load(&state.jobs.db.lock().unwrap(), "lib", &batch.id).unwrap();
+        for file in &mut checkpointed.files {
+            file.awaiting_plan = false;
+            file.publication_pending = true;
+        }
         for (index, file) in checkpointed.files.iter_mut().take(2).enumerate() {
             let output = root.join(&file.file_name);
             std::fs::create_dir_all(output.parent().unwrap()).unwrap();
@@ -2843,148 +2730,257 @@ mod tests {
     }
 
     #[test]
-    fn complete_groups_publish_before_batch_seal_and_resume_without_overwriting_uploads() {
-        let dir = tempfile::tempdir().unwrap();
-        let jobs = Jobs::open(&dir.path().join("jobs.sqlite"), dir.path()).unwrap();
-        jobs.add_folder("lib", ".").unwrap();
-        let mut batch = prepare(
-            &jobs,
-            &fixture_catalog(&jobs),
-            "lib",
-            structure_input(
-                jobs.root(),
-                &["first.CR3", "first.CR3.xmp", "second.CR3"],
-                false,
-            ),
-        )
-        .unwrap();
-        for file in &mut batch.files {
-            if file.input.relative_path == "first.CR3" {
-                std::fs::write(staging(jobs.root(), &batch.id, &file.input.id), b"original")
-                    .unwrap();
-                file.uploaded = true;
-            }
+    fn completed_groups_wait_for_finish_and_legacy_groups_resume_in_place() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let jobs = Jobs::open(&dir.path().join("jobs.sqlite"), dir.path())?;
+        let folder = jobs.add_folder("lib", ".")?;
+        let store = fixture_catalog(&jobs);
+        let input = structure_input(
+            jobs.root(),
+            &["first.CR3", "first.CR3.xmp", "second.CR3"],
+            true,
+        );
+        let mut batch = prepare(&jobs, "lib", input.clone())?;
+        for index in 0..2 {
+            stage_fixture(&mut batch, index, b"original")?;
         }
-        save(&jobs.db.lock().unwrap(), "lib", &batch).unwrap();
-        finish_batch(&jobs, None, "lib", &batch.id, None).unwrap();
+        save(&jobs.db.lock().unwrap(), "lib", &batch)?;
+        assert_eq!(
+            finish_batch(&jobs, &store, "lib", &batch.id, None)?["status"],
+            "uploading"
+        );
+        assert_eq!(status(&jobs, "lib", &batch.id)?["completedFiles"], 0);
+        assert!(jobs.jobs(10)?.is_empty());
         assert!(!jobs.root().join("first.CR3").exists());
-        assert!(jobs.jobs(100).unwrap().is_empty());
+        assert!(!jobs.root().join("first.CR3.xmp").exists());
+
         for file in &mut batch.files {
-            if file.input.relative_path.ends_with("xmp") {
-                std::fs::write(staging(jobs.root(), &batch.id, &file.input.id), b"original")
-                    .unwrap();
-                file.uploaded = true;
-            }
+            file.awaiting_plan = false;
         }
-        save(&jobs.db.lock().unwrap(), "lib", &batch).unwrap();
-        finish_batch(&jobs, None, "lib", &batch.id, None).unwrap();
-        let published = load(&jobs.db.lock().unwrap(), "lib", &batch.id).unwrap();
-        assert!(!published.finished && !published.finish_requested);
-        assert_eq!(published.files.iter().filter(|f| f.published).count(), 2);
-        assert_eq!(published.group_jobs.len(), 1);
-        assert!(jobs.root().join("first.CR3.xmp").exists());
-        assert!(!jobs.root().join("second.CR3").exists());
+        for file in &mut batch.files[..2] {
+            file.matched = true;
+            file.file_name = file.file_name.replacen("first", "first (1)", 1);
+            let staged = staging(jobs.root(), &batch.id, &file.input.id);
+            let output = jobs.root().join(&file.file_name);
+            std::fs::hard_link(&staged, &output)?;
+            std::fs::remove_file(&staged)?;
+            file.published = true;
+            file.publication_pending = false;
+        }
+        let published = jobs.root().join("first (1).CR3");
+        let inode = std::fs::metadata(&published)?.ino();
+        let old_job = jobs.enqueue_manual_file(&folder.id, &published)?;
+        batch
+            .group_jobs
+            .insert("/first (1)".into(), old_job.id.clone());
+        let mut legacy = serde_json::to_value(&batch)?;
+        for file in legacy["files"].as_array_mut().unwrap() {
+            file.as_object_mut().unwrap().remove("awaitingPlan");
+        }
+        jobs.db.lock().unwrap().execute(
+            "UPDATE imports SET manifest=? WHERE id=?",
+            params![legacy.to_string(), batch.id],
+        )?;
+        let mut resumed = prepare(&jobs, "lib", input)?;
         assert!(
-            !group_pending_publication(&jobs, "lib", &[jobs.root().join("first.CR3")]).unwrap()
-        );
-        assert!(
-            group_pending_publication(&jobs, "lib", &[jobs.root().join("second.CR3")]).unwrap()
-        );
-        finish_batch(&jobs, None, "lib", &batch.id, None).unwrap();
-        assert_eq!(jobs.jobs(100).unwrap().len(), 1);
-        // A publication snapshot must not erase a concurrent upload or seal.
-        let mut latest = published.clone();
-        latest.finish_requested = true;
-        let second = latest
-            .files
-            .iter_mut()
-            .find(|f| f.input.relative_path == "second.CR3")
-            .unwrap();
-        second.uploaded = true;
-        second.received_sha256 = Some("concurrent-upload".into());
-        save(&jobs.db.lock().unwrap(), "lib", &latest).unwrap();
-        let first = published.files.iter().find(|f| f.published).unwrap();
-        let staged = staging(jobs.root(), &batch.id, &first.input.id);
-        std::fs::hard_link(jobs.root().join(&first.file_name), &staged).unwrap();
-        publish_checkpoint(
-            &jobs,
-            "lib",
-            &published,
-            &mut vec![(staged, jobs.root().to_owned())],
-        )
-        .unwrap();
-        let merged = load(&jobs.db.lock().unwrap(), "lib", &batch.id).unwrap();
-        assert!(merged.finish_requested);
-        assert!(
-            merged
-                .files
+            resumed.files[..2]
                 .iter()
-                .any(|f| f.received_sha256.as_deref() == Some("concurrent-upload"))
+                .all(|f| f.uploaded && f.published && f.matched)
         );
+        assert!(!resumed.files[2].uploaded && !resumed.files[2].matched);
+        stage_fixture(&mut resumed, 2, b"original")?;
+        let done = finish_fixture(&jobs, &store, &mut resumed)?;
+        assert!(done.finished && done.files.iter().all(|f| f.published && f.matched));
+        assert_eq!(std::fs::metadata(&published)?.ino(), inode);
+        assert_eq!(std::fs::read(published)?, b"original");
+        assert_eq!(
+            std::fs::read(jobs.root().join("first (1).CR3.xmp"))?,
+            b"original"
+        );
+        assert_eq!(std::fs::read(jobs.root().join("second.CR3"))?, b"original");
+        assert_eq!(done.group_jobs.get("/first (1)"), Some(&old_job.id));
+        assert_eq!(jobs.jobs(10)?.len(), 2);
+        execute_finish(&jobs, &store, "lib", &batch.id, None)?;
+        assert_eq!(jobs.jobs(10)?.len(), 2);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn prepare_resume_requeues_failed_early_group_and_clears_publication_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("photos");
-        std::fs::create_dir(&root).unwrap();
-        let keeps = dir.path().join("keeps");
-        let state = Arc::new(AppState {
-            store: Arc::new(
-                crate::store::Store::open(&keeps.join("db/control_plane.sqlite"), true).unwrap(),
-            ),
-            previews: Arc::new(
-                crate::previews::PreviewStorage::new(
-                    &keeps,
-                    Some(&root),
-                    "http://localhost",
-                    "test-preview-key-01234567890123456789",
-                )
-                .unwrap(),
-            ),
-            jobs: Arc::new(Jobs::open(&keeps.join("db/jobs.sqlite"), &root).unwrap()),
-            access_token: String::new(),
-            library_id: "lib".into(),
-            original_root_names: Default::default(),
-        });
-        state.jobs.add_folder("lib", ".").unwrap();
+    async fn resume_requeues_failed_group_and_clears_publication_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = fixture_state(dir.path())?;
         let input = structure_input(state.jobs.root(), &["first.CR3", "second.CR3"], false);
-        let mut batch = prepare(&state.jobs, &state.store, "lib", input.clone()).unwrap();
-        let first = batch
-            .files
-            .iter_mut()
-            .find(|f| f.input.relative_path == "first.CR3")
-            .unwrap();
-        std::fs::write(staging(&root, &batch.id, &first.input.id), b"original").unwrap();
-        first.uploaded = true;
-        save(&state.jobs.db.lock().unwrap(), "lib", &batch).unwrap();
-        finish_batch(&state.jobs, Some(&state.store), "lib", &batch.id, None).unwrap();
-        let mut batch = load(&state.jobs.db.lock().unwrap(), "lib", &batch.id).unwrap();
+        let mut batch = prepare(&state.jobs, "lib", input.clone())?;
+        for i in 0..2 {
+            stage_fixture(&mut batch, i, b"original")?;
+        }
+        let mut batch = finish_fixture(&state.jobs, &state.store, &mut batch)?;
         let old_job = batch.group_jobs.values().next().unwrap().clone();
-        state.jobs.db.lock().unwrap().execute("UPDATE jobs SET status='failed',failed=1,error='synthetic index failure' WHERE id=?",[&old_job]).unwrap();
+        state.jobs.db.lock().unwrap().execute(
+            "UPDATE jobs SET status='failed',failed=1,error='synthetic index failure' WHERE id=?",
+            [&old_job],
+        )?;
         assert_eq!(
-            pipeline_status(&state, "lib", &batch.id).unwrap()["status"],
+            pipeline_status(&state, "lib", &batch.id)?["status"],
             "failed"
         );
         batch.finish_error = Some("synthetic publication failure".into());
-        save(&state.jobs.db.lock().unwrap(), "lib", &batch).unwrap();
-        let _ = prepare_handler(
+        save(&state.jobs.db.lock().unwrap(), "lib", &batch)?;
+        let _ = finish(
             State(state.clone()),
-            Path("lib".into()),
-            Json(serde_json::to_value(input).unwrap()),
+            Path(("lib".into(), batch.id.clone())),
+            Query(FinishQuery { asynchronous: true }),
         )
         .await
         .ok()
-        .unwrap();
-        let resumed = load(&state.jobs.db.lock().unwrap(), "lib", &batch.id).unwrap();
+        .context("resume failed finish")?;
+        let resumed = load(&state.jobs.db.lock().unwrap(), "lib", &batch.id)?;
         assert!(resumed.finish_error.is_none());
-        assert!(!resumed.finished);
         assert_ne!(resumed.group_jobs.values().next().unwrap(), &old_job);
         assert_eq!(
-            pipeline_status(&state, "lib", &batch.id).unwrap()["status"],
+            pipeline_status(&state, "lib", &batch.id)?["status"],
+            "indexing"
+        );
+        assert!(resumed.files.iter().all(|f| f.uploaded));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_indexed_group_with_new_companion_is_published_and_reindexed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = fixture_state(dir.path())?;
+        let jobs = &state.jobs;
+        let mut input =
+            structure_input(jobs.root(), &["A/IMG.CR3", "B/IMG.CR3", "B/IMG.HEIC"], true);
+        input.preserve_structure = false;
+        input.files[2].sha256 = None;
+        let mut batch = prepare(jobs, "lib", input)?;
+        let raw = jobs.root().join("IMG.CR3");
+        std::fs::write(&raw, b"original")?;
+        fixture_original(&state.store, &raw);
+        let legacy = &mut batch.files[0];
+        legacy.file_name = "IMG.CR3".into();
+        legacy.received_sha256 = legacy.input.sha256.clone();
+        legacy.awaiting_plan = false;
+        legacy.matched = true;
+        legacy.uploaded = true;
+        legacy.published = true;
+        let folder = jobs.folders()?.pop().context("missing folder")?;
+        let old_job = jobs.enqueue_manual_file(&folder.id, &raw)?;
+        jobs.db.lock().unwrap().execute(
+            "UPDATE jobs SET status='completed' WHERE id=?",
+            [&old_job.id],
+        )?;
+        batch.group_jobs.insert("/img".into(), old_job.id.clone());
+        stage_fixture(&mut batch, 1, b"original")?;
+        stage_fixture(&mut batch, 2, b"new heic")?;
+        batch.finish_requested = true;
+        save(&jobs.db.lock().unwrap(), "lib", &batch)?;
+
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let paused = finish_batch(jobs, &state.store, "lib", &batch.id, Some(&stop))?;
+        assert_eq!(paused["status"], "publishing");
+        let checkpoint = load(&jobs.db.lock().unwrap(), "lib", &batch.id)?;
+        assert!(checkpoint.files[1].skipped && checkpoint.files[1].file_name == "IMG.CR3");
+        assert!(!checkpoint.files[2].published && checkpoint.group_jobs.is_empty());
+        let finished = execute_finish(jobs, &state.store, "lib", &batch.id, None)?;
+        assert_eq!(finished["status"], "finished");
+        let done = load(&jobs.db.lock().unwrap(), "lib", &batch.id)?;
+        assert!(done.finished && done.files.iter().all(|f| f.published));
+        let new_job = done.group_jobs.get("/img").context("missing reindex job")?;
+        assert_ne!(new_job, &old_job.id);
+        assert_eq!(
+            jobs.job(new_job)?.context("missing queued job")?.status,
+            "pending"
+        );
+        assert_eq!(jobs.jobs(10)?.len(), 2);
+        assert_eq!(std::fs::read(raw)?, b"original");
+        assert_eq!(std::fs::read(jobs.root().join("IMG.HEIC"))?, b"new heic");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_finish_retries_failed_index_job_from_legacy_upload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = fixture_state(dir.path())?;
+        let jobs = &state.jobs;
+        let mut input = structure_input(jobs.root(), &["first.CR3", "second.CR3"], true);
+        input.files[1].sha256 = None;
+        let mut batch = prepare(jobs, "lib", input)?;
+        let first = &mut batch.files[0];
+        first.awaiting_plan = false;
+        first.matched = true;
+        first.uploaded = true;
+        first.published = true;
+        first.received_sha256 = first.input.sha256.clone();
+        let path = jobs.root().join("first.CR3");
+        std::fs::write(&path, b"original")?;
+        let folder = jobs.folders()?.pop().unwrap();
+        let old_job = jobs.enqueue_manual_file(&folder.id, &path)?;
+        jobs.db.lock().unwrap().execute(
+            "UPDATE jobs SET status='failed',failed=1,error='legacy index failure' WHERE id=?",
+            [&old_job.id],
+        )?;
+        batch.group_jobs.insert("/first".into(), old_job.id.clone());
+        batch.files[1].awaiting_plan = false;
+        stage_fixture(&mut batch, 1, b"newbytes")?;
+        save(&jobs.db.lock().unwrap(), "lib", &batch)?;
+        assert_eq!(
+            pipeline_status(&state, "lib", &batch.id)?["status"],
             "uploading"
         );
-        assert_eq!(resumed.files.iter().filter(|f| f.uploaded).count(), 1);
+        let _ = finish(
+            State(state.clone()),
+            Path(("lib".into(), batch.id.clone())),
+            Query(FinishQuery {
+                asynchronous: false,
+            }),
+        )
+        .await
+        .ok()
+        .context("finish legacy import")?;
+        let finished = load(&jobs.db.lock().unwrap(), "lib", &batch.id)?;
+        assert!(finished.finished);
+        assert_ne!(finished.group_jobs.get("/first"), Some(&old_job.id));
+        assert_eq!(
+            pipeline_status(&state, "lib", &batch.id)?["status"],
+            "indexing"
+        );
+        assert_eq!(std::fs::read(path)?, b"original");
+        assert_eq!(std::fs::read(jobs.root().join("second.CR3"))?, b"newbytes");
+        Ok(())
+    }
+
+    #[test]
+    fn publication_checkpoint_preserves_newer_manifest_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let jobs = Jobs::open(&dir.path().join("jobs.sqlite"), dir.path())?;
+        jobs.add_folder("lib", ".")?;
+        let input = structure_input(jobs.root(), &["first.CR3", "second.CR3"], false);
+        let mut snapshot = prepare(&jobs, "lib", input)?;
+        let mut latest = snapshot.clone();
+        stage_fixture(&mut latest, 0, b"original")?;
+        stage_fixture(&mut latest, 1, b"original")?;
+        latest.finish_requested = true;
+        save(&jobs.db.lock().unwrap(), "lib", &latest)?;
+        let staged = staging(jobs.root(), &snapshot.id, &snapshot.files[0].input.id);
+        let output = jobs.root().join("first.CR3");
+        std::fs::hard_link(&staged, &output)?;
+        snapshot.files[0].published = true;
+        publish_checkpoint(
+            &jobs,
+            "lib",
+            &snapshot,
+            &mut vec![(staged, jobs.root().to_owned())],
+        )?;
+        let merged = load(&jobs.db.lock().unwrap(), "lib", &snapshot.id)?;
+        assert!(merged.finish_requested && merged.files[0].published && merged.files[1].uploaded);
+        assert_eq!(
+            merged.files[1].received_sha256,
+            latest.files[1].received_sha256
+        );
+        Ok(())
     }
 
     #[test]
@@ -2994,7 +2990,6 @@ mod tests {
         jobs.add_folder("lib", ".").unwrap();
         let mut batch = prepare(
             &jobs,
-            &fixture_catalog(&jobs),
             "lib",
             structure_input(jobs.root(), &["image.CR3"], false),
         )
@@ -3023,22 +3018,22 @@ mod tests {
         jobs.add_folder("lib", ".").unwrap();
         let names: Vec<_> = (0..256).map(|index| format!("image-{index}.CR3")).collect();
         let paths: Vec<_> = names.iter().map(String::as_str).collect();
-        let mut batch = prepare(
-            &jobs,
-            &fixture_catalog(&jobs),
-            "lib",
-            structure_input(jobs.root(), &paths, false),
-        )
-        .unwrap();
-        for file in &mut batch.files {
-            std::fs::write(staging(&root, &batch.id, &file.input.id), b"original").unwrap();
-            file.uploaded = true;
+        let mut batch = prepare(&jobs, "lib", structure_input(jobs.root(), &paths, false)).unwrap();
+        for index in 0..batch.files.len() {
+            stage_fixture(&mut batch, index, b"original").unwrap();
         }
         batch.finish_requested = true;
         save(&jobs.db.lock().unwrap(), "lib", &batch).unwrap();
         let stopping = std::sync::atomic::AtomicBool::new(true);
         assert_eq!(
-            finish_batch(&jobs, None, "lib", &batch.id, Some(&stopping)).unwrap()["status"],
+            finish_batch(
+                &jobs,
+                &fixture_catalog(&jobs),
+                "lib",
+                &batch.id,
+                Some(&stopping)
+            )
+            .unwrap()["status"],
             "publishing"
         );
         assert!(
@@ -3049,7 +3044,7 @@ mod tests {
         assert!(jobs.jobs(100).unwrap().is_empty());
         let worker = std::thread::spawn({
             let (jobs, id) = (jobs.clone(), batch.id.clone());
-            move || finish_batch(&jobs, None, "lib", &id, None).unwrap()
+            move || finish_batch(&jobs, &fixture_catalog(&jobs), "lib", &id, None).unwrap()
         });
         let mut observed_checkpoint = false;
         while !worker.is_finished() {
@@ -3066,7 +3061,8 @@ mod tests {
             observed_checkpoint,
             "database must remain accessible between publication checkpoints"
         );
-        let repeated = finish_batch(&jobs, None, "lib", &batch.id, None).unwrap();
+        let repeated =
+            finish_batch(&jobs, &fixture_catalog(&jobs), "lib", &batch.id, None).unwrap();
         assert_eq!(result["job"]["id"], repeated["job"]["id"]);
         assert_eq!(jobs.jobs(1000).unwrap().len(), 256);
         assert!(
@@ -3075,6 +3071,43 @@ mod tests {
                 .iter()
                 .all(|file| root.join(&file.file_name).is_file())
         );
+    }
+
+    #[test]
+    fn source_directory_case_separates_flattened_groups_and_sidecar_forms() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let jobs = Jobs::open(&dir.path().join("jobs.sqlite"), dir.path())?;
+        jobs.add_folder("lib", ".")?;
+        let mut input = structure_input(
+            jobs.root(),
+            &[
+                "Trip/IMG.NEF",
+                "Trip/img.jpg",
+                "Trip/img.xmp",
+                "Trip/IMG.NEF.xmp",
+                "trip/IMG.NEF",
+            ],
+            false,
+        );
+        input.preserve_structure = false;
+        let batch = prepare(&jobs, "lib", input)?;
+        let result = stage_and_finish(&jobs, batch, &[b"original".as_slice(); 5])?;
+        assert_eq!(result.group_jobs.len(), 2);
+        assert_eq!(
+            result
+                .files
+                .iter()
+                .map(|f| f.file_name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "IMG.NEF",
+                "IMG.jpg",
+                "IMG.xmp",
+                "IMG.NEF.xmp",
+                "IMG (1).NEF",
+            ]
+        );
+        Ok(())
     }
 
     #[test]
@@ -3088,12 +3121,11 @@ mod tests {
                 id: uuid::Uuid::new_v4().to_string(),
                 relative_path: p.to_string(),
                 size: 1,
-                sha256: Some("a".repeat(64)),
+                sha256: None,
             })
             .collect();
         let batch = prepare(
             &jobs,
-            &fixture_catalog(&jobs),
             "lib",
             Prepare {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -3104,6 +3136,7 @@ mod tests {
             },
         )
         .unwrap();
+        let batch = stage_and_finish(&jobs, batch, &[b"x".as_slice(); 3]).unwrap();
         assert_eq!(
             batch
                 .files
@@ -3134,7 +3167,6 @@ mod tests {
             ];
             let batch = prepare(
                 &jobs,
-                &fixture_catalog(&jobs),
                 "lib",
                 Prepare {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -3153,6 +3185,7 @@ mod tests {
                 },
             )
             .unwrap();
+            let batch = stage_and_finish(&jobs, batch, &[b"x".as_slice(); 3]).unwrap();
             assert_eq!(
                 batch
                     .files
@@ -3187,124 +3220,258 @@ mod tests {
                 id: uuid::Uuid::new_v4().to_string(),
                 relative_path: "card/IMG.HEIC".into(),
                 size: 1,
-                sha256: Some("a".repeat(64)),
+                sha256: None,
             }],
         };
-        let batch = prepare(&jobs, &fixture_catalog(&jobs), "lib", input.clone()).unwrap();
+        let store = fixture_catalog(&jobs);
+        let mut batch = prepare(&jobs, "lib", input.clone()).unwrap();
+        stage_fixture(&mut batch, 0, b"x").unwrap();
+        batch.finish_requested = true;
+        save(&jobs.db.lock().unwrap(), "lib", &batch).unwrap();
+        let stopping = std::sync::atomic::AtomicBool::new(true);
+        finish_batch(&jobs, &store, "lib", &batch.id, Some(&stopping)).unwrap();
+        let batch = load(&jobs.db.lock().unwrap(), "lib", &batch.id).unwrap();
         assert_eq!(batch.files[0].file_name, "IMG (1).HEIC");
+        assert!(!batch.files[0].published && !jobs.root().join("IMG (1).HEIC").exists());
         drop(jobs);
         let jobs = Jobs::open(&db, &root).unwrap();
-        let resumed = prepare(&jobs, &fixture_catalog(&jobs), "lib", input.clone()).unwrap();
+        let resumed = prepare(&jobs, "lib", input.clone()).unwrap();
         assert_eq!(resumed.files[0].file_name, batch.files[0].file_name);
         let mut other = input;
         other.id = uuid::Uuid::new_v4().to_string();
+        let other = prepare(&jobs, "lib", other).unwrap();
         assert_eq!(
-            prepare(&jobs, &fixture_catalog(&jobs), "lib", other)
-                .unwrap()
-                .files[0]
-                .file_name,
+            stage_and_finish(&jobs, other, &[b"x"]).unwrap().files[0].file_name,
             "IMG (2).HEIC"
         );
     }
     #[test]
-    fn matching_is_incremental_scoped_and_rejects_partial_groups() {
-        let dir = tempfile::tempdir().unwrap();
-        let jobs = Jobs::open(&dir.path().join("jobs.sqlite"), dir.path()).unwrap();
-        jobs.add_folder("lib", ".").unwrap();
-        std::fs::create_dir(dir.path().join("target")).unwrap();
-        std::fs::write(dir.path().join("elsewhere.CR3"), b"original").unwrap();
-        std::fs::write(dir.path().join("target/first.CR3"), b"original").unwrap();
-        let store = fixture_catalog(&jobs);
-        fixture_original(&store, &jobs.root().join("target/first.CR3"));
-        let mut input = structure_input(
-            &jobs.root().join("target"),
-            &["first.CR3", "first.xmp", "second.CR3"],
-            true,
-        );
-        input.preserve_structure = false;
+    fn finish_matches_complete_groups_against_current_destination() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = fixture_state(dir.path())?;
+        let jobs = &state.jobs;
+        let store = &state.store;
+        let target = jobs.root().join("target");
+        std::fs::create_dir(&target)?;
+        std::fs::write(jobs.root().join("outside.CR3"), b"outside!")?;
+        std::fs::write(target.join("first.CR3"), b"original")?;
+        fixture_original(store, &target.join("first.CR3"));
+        let mut input = structure_input(&target, &["first.CR3", "first.xmp", "second.CR3"], true);
         for file in &mut input.files {
             file.sha256 = None;
         }
-        let initial = prepare(&jobs, &fixture_catalog(&jobs), "lib", input.clone()).unwrap();
-        assert!(
-            initial
-                .files
+        let mut batch = prepare(jobs, "lib", input.clone())?;
+        assert!(batch.files.iter().all(|f| !f.matched && !f.uploaded));
+        stage_fixture(&mut batch, 0, b"original")?;
+        save(&jobs.db.lock().unwrap(), "lib", &batch)?;
+        let mut changed = input.clone();
+        changed.files[0].sha256 = Some("0".repeat(64));
+        assert!(prepare(jobs, "lib", changed).is_err());
+        let resumed = prepare(jobs, "lib", input)?;
+        assert!(resumed.files[0].uploaded && !resumed.files[1].uploaded);
+        assert!(resumed.files.iter().all(|f| !f.matched));
+        stage_fixture(&mut batch, 1, b"original")?;
+        stage_fixture(&mut batch, 2, b"latefile")?;
+        std::fs::write(target.join("late.CR3"), b"latefile")?;
+        fixture_original(store, &target.join("late.CR3"));
+        let done = finish_fixture(jobs, store, &mut batch)?;
+        assert_eq!(
+            done.files
                 .iter()
-                .all(|file| !file.matched && !file.uploaded)
+                .map(|f| (f.file_name.as_str(), f.skipped))
+                .collect::<Vec<_>>(),
+            [
+                ("first.CR3", true),
+                ("first.xmp", false),
+                ("late.CR3", true)
+            ]
         );
-        let mut matching = input.files[..2].to_vec();
-        for file in &mut matching {
-            file.sha256 = Some(format!("{:x}", Sha256::digest(b"original")));
+        for file in &done.files {
+            assert!(!staging(&target, &batch.id, &file.input.id).exists());
         }
+        let empty = jobs.root().join("empty");
+        std::fs::create_dir(&empty)?;
+        let mut other = structure_input(&empty, &["new.CR3"], true);
+        other.files[0].sha256 = None;
+        let mut other = prepare(jobs, "lib", other)?;
+        stage_fixture(&mut other, 0, b"outside!")?;
+        assert!(!finish_fixture(jobs, store, &mut other)?.files[0].skipped);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_source_groups_can_share_one_existing_file_and_compute_lease() -> Result<()> {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir()?;
+        let state = fixture_state(dir.path())?;
+        let jobs = &state.jobs;
+        let store = &state.store;
+        let existing = jobs.root().join("existing.CR3");
+        std::fs::write(&existing, b"original")?;
+        fixture_original(store, &existing);
+        let mut input = structure_input(jobs.root(), &["A/photo.CR3", "B/photo.CR3"], true);
+        input.preserve_structure = false;
+        let mut batch = prepare(jobs, "lib", input)?;
+        reserve_compute(store, "lib", &batch, Some("mac"))?;
+        for index in 0..2 {
+            stage_fixture(&mut batch, index, b"original")?;
+        }
+        let done = finish_fixture(jobs, store, &mut batch)?;
         assert!(
-            match_group(
-                &jobs,
-                (&fixture_catalog(&jobs), None),
-                "lib",
-                &initial.id,
-                &matching[0].id,
-                matching[..1].to_vec()
-            )
-            .is_err()
+            done.files
+                .iter()
+                .all(|f| f.skipped && f.file_name == "existing.CR3")
         );
-        let matched = match_group(
-            &jobs,
-            (&fixture_catalog(&jobs), None),
-            "lib",
-            &initial.id,
-            &matching[0].id,
-            matching.clone(),
-        )
-        .unwrap();
-        assert_eq!(matched.files.len(), 2);
-        assert!(matched.files[0].skipped);
-        assert!(!matched.files[1].skipped);
-        let resumed = prepare(&jobs, &fixture_catalog(&jobs), "lib", input.clone()).unwrap();
-        assert!(!resumed.files[2].matched);
-        matching[0].sha256 = Some("0".repeat(64));
-        assert!(
-            match_group(
-                &jobs,
-                (&fixture_catalog(&jobs), None),
-                "lib",
-                &initial.id,
-                &input.files[0].id,
-                matching
-            )
-            .is_err()
+        assert_eq!(done.group_jobs.len(), 1);
+        let leases: Vec<String> = store
+            .read()?
+            .prepare("SELECT path FROM import_compute_leases")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(leases, [existing.to_str().unwrap()]);
+        jobs.db.lock().unwrap().execute(
+            "UPDATE jobs SET status='completed' WHERE id=?",
+            [done.job_id.context("missing index job")?],
+        )?;
+        store.reconcile_cache()?;
+        store.lock()?.execute(
+            "UPDATE media_cache SET status='ready',thumbnail=?,browse_thumbnail=?",
+            params![
+                json!({"version":"preview"}).to_string(),
+                json!({"sourceThumbnailVersion":"preview","spec":crate::browse_cache::SPEC})
+                    .to_string()
+            ],
+        )?;
+        assert_eq!(
+            pipeline_status(&state, "lib", &batch.id)?["status"],
+            "finished"
         );
-        // The next photo sees destination changes made after batch creation.
-        std::fs::write(dir.path().join("target/late.CR3"), b"latefile").unwrap();
-        fixture_original(&store, &jobs.root().join("target/late.CR3"));
-        let mut second = input.files[2].clone();
-        second.sha256 = Some(format!("{:x}", Sha256::digest(b"latefile")));
-        let result = match_group(
-            &jobs,
-            (&fixture_catalog(&jobs), None),
-            "lib",
-            &initial.id,
-            &second.id,
-            vec![second.clone()],
-        )
-        .unwrap();
-        assert_eq!(result.files[0].file_name, "late.CR3");
-        assert!(result.files[0].skipped);
-        // Another destination must not use identical files outside that directory.
-        std::fs::create_dir(dir.path().join("empty")).unwrap();
-        let mut other = structure_input(&jobs.root().join("empty"), &["new.CR3"], true);
-        other.files[0].sha256 = Some(format!("{:x}", Sha256::digest(b"outside!")));
-        other.preserve_structure = false;
-        let prepared = prepare(&jobs, &fixture_catalog(&jobs), "lib", other.clone()).unwrap();
-        let result = match_group(
-            &jobs,
-            (&fixture_catalog(&jobs), None),
-            "lib",
-            &prepared.id,
-            &other.files[0].id,
-            other.files.clone(),
-        )
-        .unwrap();
-        assert!(!result.files[0].skipped);
+        store
+            .lock()?
+            .execute("UPDATE import_compute_leases SET expires_at=0", [])?;
+        let response = router()
+            .with_state(state)
+            .oneshot(
+                axum::http::Request::get(format!("/libraries/lib/imports/{}/finish", batch.id))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let result: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(result["status"], "finished", "{result}");
+        assert_eq!(result["indexTotal"], 1);
+        assert_eq!(result["indexedFiles"], 1);
+        assert_eq!(result["thumbnailCompleted"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_directory_skip_requires_every_original_on_disk_at_match_and_cleanup() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        for (replace_raw_before_match, include_heif) in
+            [(true, true), (false, false), (false, true)]
+        {
+            let dir = tempfile::tempdir()?;
+            let state = fixture_state(dir.path())?;
+            let (jobs, store) = (&state.jobs, &state.store);
+            let existing = jobs.root().join("existing");
+            let target = jobs.root().join("target");
+            std::fs::create_dir(&existing)?;
+            std::fs::create_dir(&target)?;
+            let raw = existing.join("retained.CR3");
+            let heif = existing.join("retained.HEIC");
+            std::fs::write(&raw, b"original")?;
+            let asset = fixture_original(store, &raw);
+            if include_heif {
+                std::fs::write(&heif, b"heifdata")?;
+                crate::physical_files::publish(
+                    &*store.lock()?,
+                    "lib",
+                    &asset,
+                    heif.to_str().unwrap(),
+                    &crate::media::sha256_file(&heif)?,
+                    "heif_original",
+                    true,
+                )?;
+            }
+            if replace_raw_before_match {
+                std::fs::write(&raw, b"replaced")?;
+            }
+            let mut input = structure_input(&target, &["photo.CR3", "photo.HEIC"], true);
+            for file in &mut input.files {
+                file.sha256 = None;
+            }
+            let mut batch = prepare(jobs, "lib", input)?;
+            stage_fixture(&mut batch, 0, b"original")?;
+            stage_fixture(&mut batch, 1, b"heifdata")?;
+            batch.finish_requested = true;
+            save(&jobs.db.lock().unwrap(), "lib", &batch)?;
+            plan_batch(jobs, store, "lib", &target, &mut batch)?;
+            let staged_raw = staging(&target, &batch.id, &batch.files[0].input.id);
+            let staged_heif = staging(&target, &batch.id, &batch.files[1].input.id);
+            let raw_inode = std::fs::metadata(&staged_raw)?.ino();
+            assert_eq!(std::fs::read(&staged_heif)?, b"heifdata");
+            if !replace_raw_before_match && include_heif {
+                assert!(
+                    batch
+                        .files
+                        .iter()
+                        .all(|f| f.skipped && f.duplicate_path.as_deref() == raw.to_str())
+                );
+                std::fs::write(&heif, b"replaced")?;
+                let error = execute_finish(jobs, store, "lib", &batch.id, None).unwrap_err();
+                assert_eq!(error.downcast_ref::<StoreError>().unwrap().status, 409);
+                assert_eq!(std::fs::read(staged_raw)?, b"original");
+                assert_eq!(std::fs::read(staged_heif)?, b"heifdata");
+                assert_eq!(std::fs::read(heif)?, b"replaced");
+            } else {
+                assert!(
+                    batch
+                        .files
+                        .iter()
+                        .all(|f| !f.skipped && f.duplicate_path.is_none())
+                );
+                execute_finish(jobs, store, "lib", &batch.id, None)?;
+                assert_eq!(
+                    std::fs::metadata(target.join("photo.CR3"))?.ino(),
+                    raw_inode
+                );
+                assert_eq!(std::fs::read(target.join("photo.CR3"))?, b"original");
+                assert_eq!(std::fs::read(target.join("photo.HEIC"))?, b"heifdata");
+                assert_eq!(
+                    std::fs::read(raw)?,
+                    if replace_raw_before_match {
+                        b"replaced"
+                    } else {
+                        b"original"
+                    }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_cleanup_preserves_replacement_at_staging_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let jobs = Jobs::open(&dir.path().join("jobs.sqlite"), dir.path())?;
+        jobs.add_folder("lib", ".")?;
+        let existing = jobs.root().join("existing.CR3");
+        std::fs::write(&existing, b"original")?;
+        let store = fixture_catalog(&jobs);
+        fixture_original(&store, &existing);
+        let input = structure_input(jobs.root(), &["incoming.CR3"], true);
+        let mut batch = prepare(&jobs, "lib", input)?;
+        stage_fixture(&mut batch, 0, b"original")?;
+        let staged = staging(jobs.root(), &batch.id, &batch.files[0].input.id);
+        let replacement = jobs.root().join("replacement");
+        std::fs::write(&replacement, b"my bytes")?;
+        std::fs::rename(replacement, &staged)?;
+        assert!(finish_fixture(&jobs, &store, &mut batch).is_err());
+        assert_eq!(std::fs::read(&staged)?, b"my bytes");
+        assert_eq!(std::fs::read(existing)?, b"original");
+        Ok(())
     }
 
     #[test]
@@ -3375,29 +3542,12 @@ mod tests {
                 preserve_structure: false,
                 files,
             };
-            let mut batch = prepare(&jobs, &fixture_catalog(&jobs), "lib", input.clone()).unwrap();
-            assert!(batch.files.iter().all(|file| !file.skipped));
-            if enabled {
-                batch = match_group(
-                    &jobs,
-                    (&fixture_catalog(&jobs), None),
-                    "lib",
-                    &batch.id,
-                    &input.files[0].id,
-                    input.files.clone(),
-                )
-                .unwrap();
-                let resumed = match_group(
-                    &jobs,
-                    (&fixture_catalog(&jobs), None),
-                    "lib",
-                    &batch.id,
-                    &input.files[0].id,
-                    input.files.clone(),
-                )
-                .unwrap();
-                assert_eq!(resumed.files[0].file_name, batch.files[0].file_name);
-            }
+            let batch = prepare(&jobs, "lib", input.clone()).unwrap();
+            assert!(batch.files.iter().all(|f| !f.skipped && !f.matched));
+            let bytes = contents.iter().map(|(_, data)| *data).collect::<Vec<_>>();
+            let batch = stage_and_finish(&jobs, batch, &bytes).unwrap();
+            let resumed = execute_finish(&jobs, &store, "lib", &batch.id, None).unwrap();
+            assert_eq!(resumed["job"]["id"], batch.job_id.as_deref().unwrap());
             assert_eq!(batch.files[0].file_name, expected);
             assert_eq!(
                 batch
@@ -3408,10 +3558,7 @@ mod tests {
                 skipped
             );
             assert_eq!(
-                prepare(&jobs, &fixture_catalog(&jobs), "lib", input)
-                    .unwrap()
-                    .files[0]
-                    .file_name,
+                prepare(&jobs, "lib", input).unwrap().files[0].file_name,
                 expected
             );
             assert_eq!(std::fs::read(root.join("IMG.CR3")).unwrap(), b"original");
@@ -3438,7 +3585,6 @@ mod tests {
             .collect();
         let error = prepare(
             &jobs,
-            &fixture_catalog(&jobs),
             "lib",
             Prepare {
                 id: uuid::Uuid::new_v4().to_string(),

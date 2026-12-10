@@ -65,15 +65,15 @@ NAS 再次检查索引归属、文件 SHA-256、XMP 照片 ID 和共享关系，
 
 `POST /libraries/{library}/directories` 接收 `{parentPath,name}`，在当前资料库已追踪的父目录中创建单层子目录，返回 `201 {path}`。名称不能是隐藏或系统目录、多层路径或包含控制字符；重名返回 409，不覆盖现有文件或目录。
 
-`POST /libraries/{library}/imports` 接收 `{id,targetPath,deduplicate,preserveStructure,workerID?,files:[{id,relativePath,size,sha256?}]}`。提供 `workerID` 时为该批次照片目标文件保存一小时计算租约；视频由 NAS 生成缩略图，不分配 Mac 计算租约；`POST /libraries/{library}/imports/{batch}/heartbeat` 接收 `{workerID}` 续期。有效租约阻止 NAS 对关联照片编码，到期后报告导入处理失败，由用户显式重试。`POST /libraries/{library}/worker/claim` 接收 `{workerID,importID}`，仅领取归属该批次且租约有效的任务，无需开启全库远端 worker。Mac 上传 thumbnail、browse 及必要 standard 后提交 complete，NAS 校验来源与任务状态。`deduplicate` 默认 false，此时不要求源文件 SHA256，不按内容跳过文件。批次和文件 ID 为 UUID；提供 SHA256 时使用小写十六进制。目标必须是活跃追踪范围内的已存在目录；来源路径仅用于识别同源配对，所有文件平铺在目标目录。每批最多 10000 项，单文件 1 字节至 8 GiB。允许 RAW、JPEG、HEIF/HEIC/HIF、MP4/MOV/M4V/AVI/MKV/MTS/M2TS 及关联 XMP；不接受独立 XMP。响应包含每项 `fileName`、`uploaded`，以及批次 `finished`、`jobId`。
+`POST /libraries/{library}/imports` 登记 `{id,targetPath,deduplicate,preserveStructure,workerID?,files:[{id,relativePath,size,sha256?}]}`。批次及文件 ID 为 UUID，可选 SHA-256 为小写十六进制。目标必须是活跃追踪范围内的已有目录。默认平铺，开启 `preserveStructure` 后保留来源子目录。每批最多 10,000 项，单文件 1 字节至 8 GiB，支持 RAW、JPEG、HEIF/HEIC/HIF、MP4/MOV/M4V/AVI/MKV/MTS/M2TS 及关联 XMP。同一清单重试时跳过 `uploaded:true` 的文件。
 
-开启 `deduplicate` 后，创建批次仅登记清单和暂定名称，不读取整批源文件或目标文件摘要。客户端按来源照片组逐组调用 `POST /libraries/{library}/imports/{batch}/files/{file}/match`，请求 `{files:[{id,relativePath,size,sha256}]}` 必须包含该组全部文件和 SHA256；响应沿用批次结构，`files` 仅包含该组的最终名称、`matched`、`skipped` 和上传状态。匹配结果持久化，断线后恢复同一批次；随后上传该组，再匹配下一组。跨目录优先通过已登记的永久照片 ID 或复核同字节的原片定位重复照片，整组跳过并返回现有 `duplicatePath`。本地配套匹配只检查该组实际目标目录这一层的文件，不比较画面相似度。以内容一致的 RAW/JPEG/HEIF 为配对依据；所有重叠配套文件都一致时跳过已有项并补齐缺失项，响应 `skipped:true`。已有 XMP 或其他配套文件冲突时整组另名。目标摘要计算不持有任务数据库锁，提交时再次验证跳过的文件。
+第一阶段，Mac 最多并发三个 `PUT /libraries/{library}/imports/{batch}/files/{file}`。NAS 边写入边计算 SHA-256，校验长度，并与请求、清单或批次记录中的已有摘要核对。文件和目录同步落盘后登记隐藏暂存链接并响应 `{uploaded:true}`。若暂存路径已存在，读取该文件核对大小和摘要，内容一致才复用。整批暂存完成后，Mac 提示可以断开来源设备。
 
-服务端按来源父目录和不区分大小写的 stem 为 RAW/HEIF/XMP 分组。目标已有相同 stem（包括不同扩展）时，全组使用 `IMG (1)` 等共同后缀，保留配对。大小写不同的 XMP 以原片 stem 和扩展规范化命名。分配名称持久化在 jobs.sqlite，同一批次 ID 和 manifest 可重复提交恢复状态。新批次开启查重时同样执行重复检查。
+第二阶段，`POST /libraries/{library}/imports/{batch}/finish?async=true` 提交持久任务。NAS 按来源父目录和不区分大小写的文件主干归组，确定整组名称。开启 `deduplicate`（API 默认关闭）时，按上传摘要和暂存 XMP 身份查重。跨目录重复整组跳过并记录 `duplicatePath`。目标目录内同内容文件可复用，缺少的配套文件按组补齐，配套文件冲突时整组另名。NAS 以无覆盖硬链接先发布 XMP 再发布原片，保存发布检查点后清理本批次暂存链接，再提交索引。重试沿用已匹配名称和已发布结果。
 
-`PUT /libraries/{library}/imports/{batch}/files/{file}` 流式上传二进制，不在内存保存完整文件。流式检查大小并计算接收摘要；如提供了源 SHA256 则额外比较。验证成功后保存到目标目录内隐藏的 `.keeps-import-*` 暂存文件，响应 `{uploaded:true}`。扫描跳过暂存文件。单文件失败可以重新上传；成功项重试不会重复写入。
+`GET /libraries/{library}/imports/{batch}/finish` 查询进度。上传期间为 `uploading`，查重和发布期间为 `publishing`，分别以 `plannedFiles`、`completedFiles` 报告已规划、已发布或跳过的文件数。随后 `indexing` 和 `thumbnails` 按照片组计数，索引和两级缩略图就绪后为 `finished`。任务失败或服务重启中断后可重新提交同一批次。省略 `async=true` 时，POST 等待文件发布并返回索引任务 `job`，整批跨目录跳过时为 `null`。
 
-`POST /libraries/{library}/imports/{batch}/finish?async=true` 要求全部文件已上传，持久提交 NAS 后台收尾任务，立即返回 `{id,status,completedFiles,totalFiles,publicationComplete,indexedFiles,indexTotal,thumbnailTotal,thumbnailCompleted,error?,job?}`；`GET` 同一路径查询进度，服务重启后继续已提交任务。状态为 `uploading`、`publishing`、`indexing`、`thumbnails`、`failed` 或 `finished`，失败后可对同一批次重新提交。`finished` 要求索引任务完成且相关照片的两级缩略图版本正确并就绪；原片发布完成单独用 `publicationComplete` 表示。元数据进度按照片文件计数（不含 XMP），媒体进度按归组后的照片计数。后台先检查目标冲突，再以不覆盖的硬链接发布全部 XMP 和原片，分批持久保存进度，不在文件操作期间占用任务数据库锁；同组文件发布进度落盘后，索引器才可写入身份元数据。最后复用扫描队列处理身份、版本与预览。省略 `async=true` 时仍等待原片发布并返回 `{job:...}`，供已发布客户端使用。完成原片发布后移除的是隐藏暂存链接；现有原片、来源照片不删除、不移动、不覆盖。发布中失败可重试，已发布项保留；批次不是目录级原子事务。若准备之后目标出现外部同名文件，返回 409 并保留该文件。
+提供 `workerID` 时，`POST /libraries/{library}/imports/{batch}/heartbeat` 用 `{workerID}` 续期一小时计算租约。finish 按最终文件名绑定租约，Mac 通过 `POST /libraries/{library}/worker/claim` 提交 `{workerID,importID}` 领取本批次照片任务，上传两级缩略图及必要的标准图。有效租约期间 NAS 跳过关联照片的本地编码，视频缩略图由 NAS 生成。
 
 批次及完成上传的暂存文件跨服务重启保留，首版没有自动过期或取消清理；未完成导入需要通过原批次继续。服务端必须运行在支持硬链接的本地 NAS 文件系统，部署及真实照片整理效果仍需 NAS 验收。
 

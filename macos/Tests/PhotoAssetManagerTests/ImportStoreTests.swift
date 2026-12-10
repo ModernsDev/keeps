@@ -8,6 +8,9 @@ import Testing
     @Test func preparesUploadsAndFinishesActualSourceFiles() async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
+        var messages: [String] = []
+        let subscription = fixture.store.$message.sink { messages.append($0) }
+        defer { subscription.cancel() }
         fixture.store.start(targetPath: "incoming")
         try await waitForCompletion(fixture.store)
         #expect(fixture.store.errorMessage == nil)
@@ -16,7 +19,9 @@ import Testing
         #expect(fixture.store.sentBytes == 6)
         #expect(fixture.store.totalBytes == 6)
         let snapshot = fixture.state.snapshot()
-        #expect(snapshot.events == ["prepare", "match:a.nef", "upload:a.nef", "match:nested/b.heic", "upload:nested/b.heic", "finish"])
+        #expect(sortedConcurrentUploads(snapshot.events) == ["prepare", "upload:a.nef", "upload:nested/b.heic", "finish"])
+        #expect(messages.contains("全部文件已保存到 NAS，可以断开来源设备。NAS 正在查重、发布并生成缩略图…"))
+        #expect(messages.last?.contains("导入完成") == true)
         #expect(snapshot.manifests.first?.targetPath == "incoming")
         #expect(snapshot.manifests.first?.deduplicate == true)
         #expect(snapshot.manifests.first?.preserveStructure == false)
@@ -26,7 +31,7 @@ import Testing
         #expect(try Data(contentsOf: fixture.root.appendingPathComponent("nested/b.heic")) == Data("abc".utf8))
     }
 
-    @Test func optionalDeduplicationHashesSourcesAndSkipsMatchedFiles() async throws {
+    @Test func reportsDuplicateReturnedByFinishAfterUploadingAllFiles() async throws {
         let fixture = try makeFixture(skipFirst: true)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         fixture.store.deduplicate = true
@@ -36,36 +41,60 @@ import Testing
         #expect(fixture.store.skippedFiles == 1)
         #expect(fixture.store.completedFiles == 2)
         let snapshot = fixture.state.snapshot()
-        #expect(snapshot.events == ["prepare", "match:a.nef", "match:nested/b.heic", "upload:nested/b.heic", "finish"])
+        #expect(sortedConcurrentUploads(snapshot.events) == ["prepare", "upload:a.nef", "upload:nested/b.heic", "finish"])
+        #expect(fixture.store.duplicatePaths == ["archive/a.nef"])
         #expect(snapshot.manifests.first?.deduplicate == true)
         #expect(snapshot.manifests.first?.files.allSatisfy { $0.sha256 == nil } == true)
     }
 
-    @Test func matchesCompletePhotoGroupBeforeUploadThenMovesToNextPhoto() async throws {
+    @Test func entirelyDuplicateBatchFinishesWithoutAnIndexJobAndAllowsNextImport() async throws {
+        let fixture = try makeFixture(skipFirst: true)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try FileManager.default.removeItem(at: fixture.root.appendingPathComponent("nested/b.heic"))
+        fixture.store.start(targetPath: "incoming")
+        try await waitForCompletion(fixture.store)
+        #expect(fixture.store.isComplete)
+        #expect(fixture.store.job == nil)
+        #expect(fixture.store.duplicatePaths == ["archive/a.nef"])
+        fixture.store.reset()
+        #expect(fixture.store.manifest == nil)
+    }
+
+    @Test func uploadsThreeFilesConcurrentlyAndFinishesOnlyAfterAllSidecars() async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         for name in ["a.jpg", "a.nef.xmp", "a.xmp"] {
             try Data("abc".utf8).write(to: fixture.root.appendingPathComponent(name))
         }
-        fixture.store.deduplicate = true
+        var byteProgress: [Int64] = []
+        let subscription = fixture.store.$sentBytes.sink { byteProgress.append($0) }
+        defer { subscription.cancel() }
+        fixture.state.holdUploads()
         fixture.store.start(targetPath: "incoming")
+        try await waitForEvent("active:3", state: fixture.state)
+        #expect(fixture.store.completedFiles == 0)
+        #expect(!fixture.state.snapshot().events.contains("finish"))
+        fixture.state.releaseUploads()
         try await waitForCompletion(fixture.store)
         #expect(fixture.store.errorMessage == nil)
-        #expect(fixture.state.snapshot().events == ["prepare", "match:a.jpg,a.nef,a.nef.xmp,a.xmp", "upload:a.jpg", "upload:a.nef", "upload:a.nef.xmp", "upload:a.xmp", "match:nested/b.heic", "upload:nested/b.heic", "finish"])
+        let snapshot = fixture.state.snapshot()
+        #expect(snapshot.maximumUploads == 3)
+        let events = snapshot.events.filter { !$0.hasPrefix("active:") }
+        #expect(sortedConcurrentUploads(events) == ["prepare", "upload:a.jpg", "upload:a.nef", "upload:a.nef.xmp", "upload:a.xmp", "upload:nested/b.heic", "finish"])
         #expect(fixture.store.sentBytes == 15)
+        #expect(byteProgress == byteProgress.sorted())
+        #expect(fixture.store.completedFiles == 5)
     }
 
-    @Test func matchedGroupsResumeWithoutMatchingAgain() async throws {
-        let fixture = try makeFixture(failUpload: true)
+    @Test func resumesLegacyMatchedAndUploadedGroupWithoutReupload() async throws {
+        let fixture = try makeFixture(legacyUploaded: true)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
-        fixture.store.deduplicate = true
-        fixture.store.start(targetPath: "incoming")
-        try await waitForCompletion(fixture.store)
-        #expect(fixture.store.errorMessage != nil)
         fixture.store.start(targetPath: "incoming")
         try await waitForCompletion(fixture.store)
         #expect(fixture.store.errorMessage == nil)
-        #expect(fixture.state.snapshot().events.filter { $0.hasPrefix("match:") } == ["match:a.nef", "match:nested/b.heic"])
+        #expect(fixture.store.completedFiles == 2)
+        #expect(fixture.store.sentBytes == 6)
+        #expect(fixture.state.snapshot().events == ["prepare", "upload:nested/b.heic", "finish"])
     }
 
     @Test func uploadFailureResumesSameManifestAndSkipsCompletedFile() async throws {
@@ -77,6 +106,7 @@ import Testing
         #expect(fixture.store.errorMessage != nil)
         #expect(fixture.store.job == nil)
         #expect(fixture.store.completedFiles == 1)
+        #expect(fixture.store.sentBytes == 3)
         let firstManifest = try #require(fixture.store.manifest)
 
         fixture.store.start(targetPath: "changed-target")
@@ -132,7 +162,7 @@ import Testing
         let expectedRoot = restoreOriginalPath ? fixture.root : renamed
         #expect(fixture.store.source?.resolvingSymlinksInPath().path == expectedRoot.resolvingSymlinksInPath().path)
         let snapshot = fixture.state.snapshot()
-        #expect(snapshot.events == ["prepare", "match:a.nef", "upload:a.nef", "prepare", "match:nested/b.heic", "upload:nested/b.heic", "finish"])
+        #expect(snapshot.events == ["prepare", "upload:a.nef", "prepare", "upload:nested/b.heic", "finish"])
         let firstManifest = try #require(snapshot.manifests.first)
         #expect(snapshot.manifests.count == 2)
         #expect(snapshot.manifests.allSatisfy { $0.id == firstManifest.id && $0.files.map(\.id) == firstManifest.files.map(\.id) })
@@ -179,7 +209,7 @@ import Testing
         #expect(fixture.store.job?.id == "import-job")
         #expect(fixture.store.sentBytes == 6)
         let snapshot = fixture.state.snapshot()
-        #expect(snapshot.events == ["prepare", "match:a.nef", "upload:a.nef", "match:nested/b.heic", "upload:nested/b.heic", "finish", "status"])
+        #expect(sortedConcurrentUploads(snapshot.events) == ["prepare", "upload:a.nef", "upload:nested/b.heic", "finish", "status"])
         #expect(snapshot.manifests.count == 1)
     }
 
@@ -214,11 +244,15 @@ import Testing
         #expect(fixture.store.errorMessage?.contains("publication failed") == true)
         #expect(fixture.store.job == nil)
         try FileManager.default.removeItem(at: fixture.root)
-        fixture.store.start(targetPath: "incoming")
-        try await waitForCompletion(fixture.store)
-        #expect(fixture.store.errorMessage == nil)
-        #expect(fixture.store.job?.id == "import-job")
-        #expect(fixture.state.snapshot().events == ["prepare", "match:a.nef", "upload:a.nef", "match:nested/b.heic", "upload:nested/b.heic", "finish", "finish"])
+        let restored = ImportStore(client: fixture.store.client)
+        #expect(restored.isFinishing)
+        #expect(restored.completedFiles == restored.fileCount)
+        #expect(restored.sentBytes == restored.totalBytes)
+        restored.start(targetPath: "incoming")
+        try await waitForCompletion(restored)
+        #expect(restored.errorMessage == nil)
+        #expect(restored.job?.id == "import-job")
+        #expect(sortedConcurrentUploads(fixture.state.snapshot().events) == ["prepare", "upload:a.nef", "upload:nested/b.heic", "finish", "finish"])
     }
 
     @Test func restartRestoresBatchAndUploadedFiles() async throws {
@@ -254,41 +288,95 @@ import Testing
         #expect(fixture.state.snapshot().events.filter { $0 == "upload:nested/b.heic" }.count == 1)
     }
 
-    @Test func processesFirstPhotoDuringSecondUploadAndPauseRestoresSingleConsumer() async throws {
-        let fixture = try makeFixture(gatedPipeline: true)
+    @Test(arguments: [true, false]) func cancelledOrFailedUploadWithdrawsActiveBytes(cancel: Bool) async throws {
+        let persistence = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: persistence) }
+        let fixture = try makeFixture(failUpload: !cancel, legacyUploaded: true, persistenceDirectory: persistence)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.state.holdUploads()
         fixture.store.start(targetPath: "incoming")
-        try await waitForEvent("held:upload:1", state: fixture.state)
-        try await waitForEvent("source:1", state: fixture.state)
+        try await waitForEvent("active:1", state: fixture.state)
+        #expect(fixture.store.sentBytes == 3)
+        try fixture.state.reportHeldUploadBytes(2)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while fixture.store.sentBytes != 5, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(fixture.store.sentBytes == 5)
+        if cancel { fixture.store.pause() } else { fixture.state.releaseUploads() }
+        try await waitForCompletion(fixture.store)
+        #expect(fixture.store.sentBytes == 3)
         #expect(fixture.store.completedFiles == 1)
-        #expect(fixture.store.job == nil)
-        #expect(!fixture.state.snapshot().events.contains("finish"))
+        #expect((fixture.store.errorMessage == nil) == cancel)
+    }
+
+    @Test func pauseMessageTracksFinishAcknowledgementAcrossRestart() async throws {
+        let persistence = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: persistence) }
+        let fixture = try makeFixture(gatedPipeline: true, persistenceDirectory: persistence)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.state.holdNextFinish()
+        fixture.store.start(targetPath: "incoming")
+        try await waitForEvent("pending:finish:1", state: fixture.state)
         fixture.store.pause()
         try await waitForCompletion(fixture.store)
-        #expect(fixture.state.snapshot().events.filter { $0 == "cancel:source" }.count == 1)
-        #expect(fixture.state.snapshot().events.filter { $0 == "cancel:upload" }.count == 1)
+        #expect(fixture.store.sentBytes == fixture.store.totalBytes)
+        #expect(fixture.store.message == "文件已全部保存到 NAS，点击继续导入可提交 NAS 处理")
+
+        let resumed = ImportStore(client: fixture.store.client, persistenceDirectory: persistence)
+        resumed.start(targetPath: "incoming")
+        try await waitForEvent("source:1", state: fixture.state)
+        resumed.pause()
+        try await waitForCompletion(resumed)
+        #expect(resumed.message.contains("NAS 继续后台导入"))
+
+        let acknowledged = ImportStore(client: fixture.store.client, persistenceDirectory: persistence)
+        fixture.state.holdNextFinish()
+        acknowledged.start(targetPath: "incoming")
+        try await waitForEvent("pending:finish:2", state: fixture.state)
+        acknowledged.pause()
+        try await waitForCompletion(acknowledged)
+        #expect(acknowledged.message.contains("NAS 继续后台导入"))
+    }
+
+    @Test func pauseDuringUploadCancelsRequestsWithoutClaimingMedia() async throws {
+        let fixture = try makeFixture(gatedPipeline: true)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.state.holdUploads()
         fixture.store.start(targetPath: "incoming")
-        try await waitForEvent("held:upload:2", state: fixture.state)
-        try await waitForEvent("source:2", state: fixture.state)
+        try await waitForEvent("active:2", state: fixture.state)
+        #expect(fixture.store.job == nil)
+        fixture.store.pause()
+        try await waitForCompletion(fixture.store)
+        let events = fixture.state.snapshot().events
+        #expect(events.filter { $0.hasPrefix("cancel:upload:") }.count == 2)
+        #expect(!events.contains("finish"))
+        #expect(!events.contains("claim:first"))
+        fixture.state.releaseUploads()
+        fixture.store.start(targetPath: "incoming")
+        try await waitForEvent("source:1", state: fixture.state)
+        #expect(fixture.store.completedFiles == 2)
         #expect(fixture.state.snapshot().events.filter { $0 == "claim:first" }.count == 1)
         fixture.store.pause()
         try await waitForCompletion(fixture.store)
-        #expect(fixture.state.snapshot().events.filter { $0 == "cancel:source" }.count == 2)
-        #expect(fixture.state.snapshot().events.filter { $0 == "cancel:upload" }.count == 2)
+        #expect(fixture.state.snapshot().events.filter { $0 == "cancel:source" }.count == 1)
     }
 
-    @Test func mediaFailureCancelsPendingUploadBeforeRetry() async throws {
+    @Test func mediaFailureKeepsCompletedUploadsAndRetriesWithoutSource() async throws {
         let fixture = try makeFixture(gatedPipeline: true)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         fixture.store.start(targetPath: "incoming")
-        try await waitForEvent("held:upload:1", state: fixture.state)
         try await waitForEvent("source:1", state: fixture.state)
         fixture.state.failPendingSource()
         try await waitForCompletion(fixture.store)
         #expect(fixture.store.errorMessage != nil)
-        #expect(fixture.store.completedFiles == 1)
-        #expect(fixture.state.snapshot().events.filter { $0 == "cancel:upload" }.count == 1)
-        #expect(!fixture.state.snapshot().events.contains("finish"))
+        #expect(fixture.store.completedFiles == 2)
+        try FileManager.default.removeItem(at: fixture.root)
+        fixture.store.start(targetPath: "incoming")
+        try await waitForEvent("source:2", state: fixture.state)
+        fixture.store.pause()
+        try await waitForCompletion(fixture.store)
+        #expect(fixture.state.snapshot().events.filter { $0.hasPrefix("upload:") }.count == 2)
     }
 
     @Test func twoMediaTasksRunTogetherWhileProgressPollsAndBothRestore() async throws {
@@ -354,7 +442,21 @@ import Testing
         #expect(fixture.store.job?.id == "import-job")
         let snapshot = fixture.state.snapshot()
         #expect(snapshot.manifests.first?.files.map(\.relativePath) == ["a.MP4", "nested/b.mov"])
-        #expect(snapshot.events == ["prepare", "match:a.MP4", "upload:a.MP4", "match:nested/b.mov", "upload:nested/b.mov", "finish", "status"])
+        #expect(sortedConcurrentUploads(snapshot.events) == ["prepare", "upload:a.MP4", "upload:nested/b.mov", "finish", "status"])
+    }
+
+    private func sortedConcurrentUploads(_ events: [String]) -> [String] {
+        var result: [String] = []
+        var uploads: [String] = []
+        for event in events {
+            if event.hasPrefix("upload:") {
+                uploads.append(event)
+            } else {
+                result += uploads.sorted() + [event]
+                uploads.removeAll()
+            }
+        }
+        return result + uploads.sorted()
     }
 
     private func waitForEvent(_ event: String, state: ImportScenario) async throws {
@@ -368,18 +470,25 @@ import Testing
         }
     }
 
-    private func makeFixture(failUpload: Bool = false, failFinish: Bool = false, skipFirst: Bool = false, publishing: Bool = false, failPrepare: Bool = false, failPublication: Bool = false, acceptFailedUpload: Bool = false, gatedPipeline: Bool = false, parallelMedia: Bool = false, persistenceDirectory: URL? = nil, afterFirstUpload: (@Sendable (URL) throws -> Void)? = nil) throws -> (root: URL, store: ImportStore, state: ImportScenario) {
+    private func makeFixture(failUpload: Bool = false, failFinish: Bool = false, skipFirst: Bool = false, legacyUploaded: Bool = false, publishing: Bool = false, failPrepare: Bool = false, failPublication: Bool = false, acceptFailedUpload: Bool = false, gatedPipeline: Bool = false, parallelMedia: Bool = false, persistenceDirectory: URL? = nil, afterFirstUpload: (@Sendable (URL) throws -> Void)? = nil) throws -> (root: URL, store: ImportStore, state: ImportScenario) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root.appendingPathComponent("nested"), withIntermediateDirectories: true)
         try Data("abc".utf8).write(to: root.appendingPathComponent("a.nef"))
         try Data("abc".utf8).write(to: root.appendingPathComponent("nested/b.heic"))
         let host = UUID().uuidString.lowercased() + ".invalid"
-        let state = ImportScenario(failUpload: failUpload, failFinish: failFinish, skipFirst: skipFirst, publishing: publishing, failPrepare: failPrepare, failPublication: failPublication, acceptFailedUpload: acceptFailedUpload, gatedPipeline: gatedPipeline, parallelMedia: parallelMedia, afterFirstUpload: { try afterFirstUpload?(root) })
+        let state = ImportScenario(failUpload: failUpload, failFinish: failFinish, skipFirst: skipFirst, legacyUploaded: legacyUploaded, publishing: publishing, failPrepare: failPrepare, failPublication: failPublication, acceptFailedUpload: acceptFailedUpload, gatedPipeline: gatedPipeline, parallelMedia: parallelMedia, gateSecond: failUpload || afterFirstUpload != nil)
         ImportProtocol.scenarios.register(state, host: host)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ImportProtocol.self]
         let client = KeepsClient(configuration: KeepsConfiguration(baseURL: URL(string: "https://\(host)")!, libraryID: "test"), session: URLSession(configuration: configuration))
         let store = ImportStore(client: client, persistenceDirectory: persistenceDirectory)
+        if failUpload || afterFirstUpload != nil {
+            state.firstCompletion = store.$completedFiles.filter { $0 == 1 }.prefix(1).sink { [weak state] _ in
+                do { try afterFirstUpload?(root) }
+                catch { Issue.record(error) }
+                state?.releaseSecond(disconnected: afterFirstUpload != nil)
+            }
+        }
         store.selectSource(root)
         return (root, store, state)
     }
@@ -404,7 +513,13 @@ private final class ImportScenario: @unchecked Sendable {
     private let publishing: Bool
     private let gatedPipeline: Bool
     private let parallelMedia: Bool
-    private let afterFirstUpload: @Sendable () throws -> Void
+    private let legacyUploaded: Bool
+    private var gateSecond: Bool
+    private var disconnected = false
+    var firstCompletion: AnyCancellable?
+    private var holdingFinish = false
+    private var holdingUploads = false
+    private var maximumUploads = 0
     private var claimedMedia = 0
     private var progressPolls = 0
     private var pending: [String: ImportProtocol] = [:]
@@ -412,11 +527,11 @@ private final class ImportScenario: @unchecked Sendable {
     private var claimed = false
     private var manifests: [KeepsImportManifest] = []
     private var uploaded: Set<UUID> = []
-    private var matched: Set<UUID> = []
     private var events: [String] = []
 
-    init(failUpload: Bool, failFinish: Bool, skipFirst: Bool, publishing: Bool, failPrepare: Bool, failPublication: Bool, acceptFailedUpload: Bool, gatedPipeline: Bool, parallelMedia: Bool, afterFirstUpload: @escaping @Sendable () throws -> Void) {
-        self.afterFirstUpload = afterFirstUpload
+    init(failUpload: Bool, failFinish: Bool, skipFirst: Bool, legacyUploaded: Bool, publishing: Bool, failPrepare: Bool, failPublication: Bool, acceptFailedUpload: Bool, gatedPipeline: Bool, parallelMedia: Bool, gateSecond: Bool) {
+        self.legacyUploaded = legacyUploaded
+        self.gateSecond = gateSecond
         self.parallelMedia = parallelMedia
         self.gatedPipeline = gatedPipeline
         self.acceptFailedUpload = acceptFailedUpload
@@ -428,23 +543,73 @@ private final class ImportScenario: @unchecked Sendable {
         self.failFinish = failFinish
     }
 
-    func snapshot() -> (events: [String], manifests: [KeepsImportManifest]) {
+    func snapshot() -> (events: [String], manifests: [KeepsImportManifest], maximumUploads: Int) {
         lock.lock(); defer { lock.unlock() }
-        return (events, manifests)
+        return (events, manifests, maximumUploads)
+    }
+
+    func holdNextFinish() {
+        lock.lock(); defer { lock.unlock() }
+        holdingFinish = true
+    }
+
+    func reportHeldUploadBytes(_ bytes: Int64) throws {
+        lock.lock()
+        let task = pending.first(where: { $0.key.hasPrefix("upload:") })?.value.task
+        lock.unlock()
+        let upload = try #require(task)
+        let delegate = try #require(upload.delegate)
+        delegate.urlSession?(.shared, task: upload, didSendBodyData: bytes, totalBytesSent: bytes, totalBytesExpectedToSend: 3)
+    }
+
+    func holdUploads() {
+        lock.lock(); defer { lock.unlock() }
+        holdingUploads = true
+    }
+
+    func releaseUploads() {
+        lock.lock()
+        holdingUploads = false
+        let requests = pending.filter { $0.key.hasPrefix("upload:") }
+        for key in requests.keys { pending.removeValue(forKey: key) }
+        lock.unlock()
+        for instance in requests.values { instance.reply(using: self) }
+    }
+
+    func releaseSecond(disconnected: Bool) {
+        lock.lock()
+        gateSecond = false
+        self.disconnected = disconnected
+        let instance = pending.removeValue(forKey: "second")
+        lock.unlock()
+        instance?.reply(using: self)
     }
 
     func hold(_ protocolInstance: ImportProtocol) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard gatedPipeline, let manifest = manifests.last else { return false }
+        guard let manifest = manifests.last else { return false }
         let request = protocolInstance.request
         let path = request.url!.path
-        if request.httpMethod == "PUT", let file = manifest.files.first(where: { path.hasSuffix($0.id.uuidString) }), file.relativePath == "nested/b.heic" {
-            let event = "upload:" + file.relativePath
-            events.append(event)
-            events.append("held:upload:\(events.filter { $0 == event }.count)")
-            pending["upload"] = protocolInstance
+        if request.httpMethod == "PUT", let file = manifest.files.first(where: { path.hasSuffix($0.id.uuidString) }) {
+            if holdingUploads {
+                pending["upload:" + file.relativePath] = protocolInstance
+                let active = pending.count
+                maximumUploads = max(maximumUploads, active)
+                events.append("active:\(active)")
+                return true
+            }
+            if gateSecond, file.relativePath == "nested/b.heic" {
+                pending["second"] = protocolInstance
+                return true
+            }
+        }
+        if holdingFinish, request.httpMethod == "POST", path.hasSuffix("/finish") {
+            holdingFinish = false
+            pending["finish"] = protocolInstance
+            events.append("pending:finish:\(1 + events.filter { $0.hasPrefix("pending:finish:") }.count)")
             return true
         }
+        guard gatedPipeline else { return false }
         if parallelMedia, path.hasSuffix("/source") {
             let id = request.url!.deletingLastPathComponent().lastPathComponent
             let event = "source:" + id
@@ -484,6 +649,8 @@ private final class ImportScenario: @unchecked Sendable {
             let body = try requestBody(request)
             let manifest = try JSONDecoder().decode(KeepsImportManifest.self, from: body)
             manifests.append(manifest)
+            disconnected = false
+            if legacyUploaded, let saved = manifest.files.first { uploaded.insert(saved.id) }
             events.append("prepare")
             if failPrepare {
                 failPrepare = false
@@ -494,40 +661,28 @@ private final class ImportScenario: @unchecked Sendable {
                 "files": manifest.files.map { file in
                     ["id": file.id.uuidString, "relativePath": file.relativePath,
                      "fileName": URL(fileURLWithPath: file.relativePath).lastPathComponent,
-                     "size": file.size, "uploaded": uploaded.contains(file.id) || (matched.contains(file.id) && skipFirst && file.relativePath == "a.nef"),
-                     "skipped": matched.contains(file.id) && skipFirst && file.relativePath == "a.nef", "matched": matched.contains(file.id)] as [String: Any]
+                     "size": file.size, "uploaded": uploaded.contains(file.id),
+                     "skipped": false, "matched": legacyUploaded && uploaded.contains(file.id)] as [String: Any]
                 },
             ])
         }
         guard let manifest = manifests.last else { throw URLError(.badServerResponse) }
-        if path.hasSuffix("/match"), request.httpMethod == "POST" {
-            struct MatchRequest: Decodable { let files: [KeepsImportFile] }
-            let files = try JSONDecoder().decode(MatchRequest.self, from: requestBody(request)).files
-            #expect(files.allSatisfy { $0.sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" })
-            events.append("match:" + files.map(\.relativePath).joined(separator: ","))
-            matched.formUnion(files.map(\.id))
-            return try JSONSerialization.data(withJSONObject: [
-                "id": manifest.id.uuidString, "targetPath": manifest.targetPath, "finished": false,
-                "files": files.map { file in
-                    ["id": file.id.uuidString, "relativePath": file.relativePath,
-                     "fileName": URL(fileURLWithPath: file.relativePath).lastPathComponent,
-                     "size": file.size, "uploaded": uploaded.contains(file.id) || (skipFirst && file.relativePath == "a.nef"),
-                     "skipped": skipFirst && file.relativePath == "a.nef", "matched": true] as [String: Any]
-                },
-            ])
-        }
         if request.httpMethod == "PUT", let file = manifest.files.first(where: { path.hasSuffix($0.id.uuidString) }) {
-            #expect(request.value(forHTTPHeaderField: "X-Keeps-Source-SHA256") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            #expect(request.value(forHTTPHeaderField: "X-Keeps-Source-SHA256") == nil)
+            if disconnected { throw URLError(.fileDoesNotExist) }
             events.append("upload:" + file.relativePath)
             if failUpload && file.relativePath == "nested/b.heic" {
                 failUpload = false
                 if acceptFailedUpload { uploaded.insert(file.id) }
                 throw NSError(domain: "ImportTest", code: 422, userInfo: [NSLocalizedDescriptionKey: "source rejected"])
             }
-            if uploaded.insert(file.id).inserted, uploaded.count == 1 { try afterFirstUpload() }
+            uploaded.insert(file.id)
             return Data("{}".utf8)
         }
+        if path.hasSuffix("/heartbeat") { return Data("{}".utf8) }
         if path.hasSuffix("/worker/claim") {
+            #expect(uploaded.count == manifest.files.count)
+            #expect(events.contains("finish"))
             if parallelMedia, !uploaded.isEmpty, claimedMedia < 3 {
                 claimedMedia += 1
                 let id = "media-\(claimedMedia)"
@@ -541,18 +696,17 @@ private final class ImportScenario: @unchecked Sendable {
             }
             return Data("{\"task\":null}".utf8)
         }
-        if path.hasSuffix("/finish"), request.httpMethod == "GET", !events.contains("finish") {
-            if parallelMedia {
-                progressPolls += 1
-                events.append("progress:\(progressPolls)")
-            }
-            return Data("{\"id\":\"\(manifest.id)\",\"status\":\"uploading\",\"completedFiles\":\(uploaded.count),\"totalFiles\":2,\"indexedFiles\":\(parallelMedia ? progressPolls : uploaded.count),\"indexTotal\":2,\"thumbnailTotal\":2,\"thumbnailCompleted\":0}".utf8)
-        }
         if path.hasSuffix("/finish") {
             events.append(request.httpMethod == "GET" ? "status" : "finish")
             #expect(path.contains(manifest.id.uuidString))
             if request.httpMethod == "POST" {
                 #expect(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems == [URLQueryItem(name: "async", value: "true")])
+            }
+            #expect(uploaded.count == manifest.files.count)
+            if gatedPipeline {
+                progressPolls += 1
+                events.append("progress:\(progressPolls)")
+                return Data("{\"id\":\"\(manifest.id)\",\"status\":\"thumbnails\",\"completedFiles\":2,\"totalFiles\":2,\"indexedFiles\":\(min(2, progressPolls)),\"indexTotal\":2,\"thumbnailTotal\":2,\"thumbnailCompleted\":0}".utf8)
             }
             if failFinish {
                 failFinish = false
@@ -565,7 +719,15 @@ private final class ImportScenario: @unchecked Sendable {
             if publishing, request.httpMethod == "POST" {
                 return Data("{\"id\":\"\(manifest.id)\",\"status\":\"publishing\",\"completedFiles\":1,\"totalFiles\":2}".utf8)
             }
-            return Data("{\"id\":\"\(manifest.id)\",\"status\":\"finished\",\"completedFiles\":2,\"totalFiles\":2,\"job\":{\"id\":\"import-job\",\"folderID\":\"folder\",\"libraryID\":\"test\",\"path\":\"incoming\",\"status\":\"queued\"}}".utf8)
+            var result: [String: Any] = [
+                "id": manifest.id.uuidString, "status": "finished",
+                "completedFiles": manifest.files.count, "totalFiles": manifest.files.count,
+                "skippedFiles": skipFirst ? 1 : 0, "duplicatePaths": skipFirst ? ["archive/a.nef"] : [],
+            ]
+            if !skipFirst || manifest.files.count > 1 {
+                result["job"] = ["id": "import-job", "folderID": "folder", "libraryID": "test", "path": "incoming", "status": "queued"]
+            }
+            return try JSONSerialization.data(withJSONObject: result)
         }
         throw URLError(.unsupportedURL)
     }
@@ -608,7 +770,15 @@ private final class ImportProtocol: URLProtocol, @unchecked Sendable {
             guard let url = request.url, let state = Self.scenarios.state(for: url.host ?? "") else {
                 throw URLError(.unsupportedURL)
             }
-            if state.hold(self) { return }
+            if !state.hold(self) { reply(using: state) }
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    func reply(using state: ImportScenario) {
+        do {
+            let url = request.url!
             let body = try state.respond(to: request)
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body)

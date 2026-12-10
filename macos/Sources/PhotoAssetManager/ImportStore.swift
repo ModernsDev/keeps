@@ -25,7 +25,13 @@ final class ImportStore: ObservableObject {
     @Published private(set) var publishedFiles = 0
     private var sources: [ImportSourceFile] = []
     private var operation: Task<Void, Never>?
-    private var activeFileID: UUID?
+    private static let uploadLimit = 3
+    private var uploadProgress: [UUID: Int64] = [:]
+    private struct UploadFailure: Error {
+        let path: String
+        let cause: Error
+    }
+    private var finishAccepted = false
     private var isWaitingForSource = false
 
     @Published private(set) var indexTotal = 0
@@ -44,6 +50,7 @@ final class ImportStore: ObservableObject {
         var sources: [ImportSourceFile]
         var bookmark: Data
         var isFinishing: Bool
+        var finishAccepted: Bool?
         var workerID: String
         var mediaTask: KeepsWorkerTask?
         var mediaTasks: [KeepsWorkerTask]?
@@ -61,6 +68,8 @@ final class ImportStore: ObservableObject {
                 isFinishing = saved.isFinishing; workerID = saved.workerID; mediaTasks = saved.mediaTasks ?? saved.mediaTask.map { [$0] } ?? []
                 preserveStructure = saved.manifest.preserveStructure; deduplicate = saved.manifest.deduplicate
                 fileCount = saved.sources.count; totalBytes = saved.sources.reduce(0) { $0 + $1.size }
+                finishAccepted = saved.finishAccepted ?? false
+                if isFinishing { completedFiles = fileCount; sentBytes = totalBytes }
                 if let first = saved.sources.first {
                     var root = first.url
                     for _ in first.sourcePath.split(separator: "/") { root.deleteLastPathComponent() }
@@ -78,7 +87,7 @@ final class ImportStore: ObservableObject {
     private func persist() throws {
         guard let manifest, let bookmark else { throw KeepsAPIError.invalidResponse }
         try FileManager.default.createDirectory(at: checkpointURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(Checkpoint(manifest: manifest, sources: sources, bookmark: bookmark, isFinishing: isFinishing, workerID: workerID, mediaTask: nil, mediaTasks: mediaTasks)).write(to: checkpointURL, options: .atomic)
+        try JSONEncoder().encode(Checkpoint(manifest: manifest, sources: sources, bookmark: bookmark, isFinishing: isFinishing, finishAccepted: finishAccepted, workerID: workerID, mediaTask: nil, mediaTasks: mediaTasks)).write(to: checkpointURL, options: .atomic)
     }
 
     func selectSource(_ url: URL) {
@@ -100,8 +109,10 @@ final class ImportStore: ObservableObject {
     }
 
     func report(_ error: Error) {
-        let file = (error as NSError).userInfo[NSFilePathErrorKey] as? String ?? manifest?.files.first { $0.id == activeFileID }?.relativePath
-        errorMessage = (file.map { "文件：\($0)\n" } ?? "") + String(reflecting: error) + "\n" + error.localizedDescription
+        let upload = error as? UploadFailure
+        let cause = upload?.cause ?? error
+        let file = upload?.path ?? (cause as NSError).userInfo[NSFilePathErrorKey] as? String
+        errorMessage = (file.map { "文件：\($0)\n" } ?? "") + String(reflecting: cause) + "\n" + cause.localizedDescription
     }
 
     func start(targetPath: String) {
@@ -112,7 +123,6 @@ final class ImportStore: ObservableObject {
             var accessedSource = source.flatMap { $0.startAccessingSecurityScopedResource() ? $0 : nil }
             defer {
                 accessedSource?.stopAccessingSecurityScopedResource()
-                activeFileID = nil
                 isBusy = false
                 operation = nil
             }
@@ -127,9 +137,9 @@ final class ImportStore: ObservableObject {
                 defer { heartbeat.cancel() }
                 try await runImport(accessedSource: &accessedSource)
             } catch is CancellationError {
-                message = isFinishing ? "Mac 处理已暂停，NAS 继续后台导入。点击继续导入可恢复处理。" : "导入已暂停，可以继续。已上传的文件保留在 NAS。"
+                message = pauseMessage
             } catch let error as URLError where error.code == .cancelled {
-                message = isFinishing ? "Mac 处理已暂停，NAS 继续后台导入。点击继续导入可恢复处理。" : "导入已暂停，可以继续。已上传的文件保留在 NAS。"
+                message = pauseMessage
             } catch {
                 report(error)
                 message = "导入未完成。可重试此批次，已上传的文件不会重复上传。"
@@ -151,8 +161,9 @@ final class ImportStore: ObservableObject {
         while true {
             try Task.checkCancellation()
             do {
-                if isFinishing, let manifest { try await runMediaPipeline(id: manifest.id) }
-                else { try await upload() }
+                if !isFinishing { try await upload() }
+                guard let manifest else { throw KeepsAPIError.invalidResponse }
+                try await runMediaPipeline(id: manifest.id)
                 return
             } catch {
                 try Task.checkCancellation()
@@ -169,11 +180,11 @@ final class ImportStore: ObservableObject {
     }
 
     private func retryImport(after error: Error) async throws {
-        switch error {
-        case KeepsAPIError.http(let status, let body) where status == 429 || status >= 500:
-            report(KeepsAPIError.http(status, body))
+        switch (error as? UploadFailure)?.cause ?? error {
+        case KeepsAPIError.http(let status, _) where status == 429 || status >= 500:
+            report(error)
             message = "服务器暂时不可用，正在恢复同一导入批次…"
-        case let error as URLError where [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(error.code):
+        case let connection as URLError where Self.isConnectionInterrupted(connection):
             report(error)
             message = "连接中断，正在恢复同一导入批次…"
         default: throw error
@@ -213,13 +224,20 @@ final class ImportStore: ObservableObject {
         if moved || stale { try persist() }
     }
 
+    private var pauseMessage: String {
+        if finishAccepted { return "Mac 处理已暂停，NAS 继续后台导入。点击继续导入可恢复处理。" }
+        if isFinishing { return "文件已全部保存到 NAS，点击继续导入可提交 NAS 处理" }
+        return "导入已暂停，可以继续。已上传的文件保留在 NAS。"
+    }
+
     func pause() { operation?.cancel() }
 
     func reset() {
-        guard !isBusy, job != nil else { return }
+        guard !isBusy, isComplete else { return }
         do { if FileManager.default.fileExists(atPath: checkpointURL.path) { try FileManager.default.removeItem(at: checkpointURL) } }
         catch { report(error); return }
         manifest = nil
+        finishAccepted = false
         isFinishing = false
         publishedFiles = 0
         sources = []
@@ -289,101 +307,58 @@ final class ImportStore: ObservableObject {
         skippedFiles = batch.files.filter { $0.skipped == true }.count
         duplicatePaths = Set(batch.files.compactMap(\.duplicatePath)).sorted()
         completedFiles = batch.files.filter(\.uploaded).count
-        let completeBytes = batch.files.filter(\.uploaded).reduce(Int64(0)) { $0 + $1.size }
-        sentBytes = completeBytes
+        sentBytes = batch.files.filter(\.uploaded).reduce(0) { $0 + $1.size }
         try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                try await self.uploadFiles(batch, sourceByPath: sourceByPath, completeBytes: completeBytes)
-            }
-            group.addTask {
-                try await self.runMediaPipeline(id: batch.id)
-            }
-            defer { group.cancelAll() }
-            while let _ = try await group.next() {}
-        }
-    }
-
-    private func uploadFiles(_ batch: KeepsImportBatch, sourceByPath: [String: ImportSourceFile], completeBytes: Int64) async throws {
-        var completeBytes = completeBytes
-        let groups = Dictionary(grouping: batch.files) { ImportSource.groupKey($0.relativePath) }
-        var processed: Set<String> = []
-        for first in batch.files {
-            let key = ImportSource.groupKey(first.relativePath)
-            guard processed.insert(key).inserted, var files = groups[key], files.contains(where: { !$0.uploaded }) else { continue }
-            if manifest?.deduplicate == true, !files.contains(where: { $0.uploaded }), !files.allSatisfy({ $0.matched == true }) {
-                let matched = try await match(files, batchID: batch.id, sourceByPath: sourceByPath)
-                files = matched.files
-                skippedFiles += files.filter { $0.skipped == true }.count
-                duplicatePaths = Set(duplicatePaths + files.compactMap(\.duplicatePath)).sorted()
-                completedFiles += files.filter(\.uploaded).count
-                completeBytes += files.filter(\.uploaded).reduce(0) { $0 + $1.size }
-                sentBytes = completeBytes
-            }
-            for file in files where !file.uploaded {
-                guard let sourceFile = sourceByPath[file.relativePath] else { throw KeepsAPIError.invalidResponse }
-                try await uploadFile(file, batchID: batch.id, source: sourceFile, completeBytes: completeBytes)
-                completeBytes += file.size
-                sentBytes = completeBytes
-                completedFiles += 1
-            }
-        }
-        try Task.checkCancellation()
-        message = "上传完成，正在提交 NAS 整理任务…"
-        isFinishing = true
-        try persist()
-    }
-
-    private func uploadFile(_ file: KeepsImportBatch.File, batchID: UUID, source: ImportSourceFile, completeBytes: Int64) async throws {
-        try Task.checkCancellation()
-        try validateSource(source)
-        message = "上传 \(file.relativePath) → \(file.fileName)"
-        activeFileID = file.id
-        let hashing = Task.detached(priority: .utility) { try ImportSource.hash(source.url).1 }
-        let hash = try await withTaskCancellationHandler { try await hashing.value } onCancel: { hashing.cancel() }
-        try validateSource(source)
-        for attempt in 0..<2 {
-            do {
-                try await client.uploadImportFile(batchID: batchID, fileID: file.id, source: source.url, sha256: hash) { [weak self] bytes in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.activeFileID == file.id else { return }
-                        self.sentBytes = completeBytes + min(bytes, file.size)
-                    }
+            var running = 0
+            for file in batch.files where !file.uploaded {
+                if running == Self.uploadLimit {
+                    try await group.next()
+                    running -= 1
                 }
-                break
-            } catch KeepsAPIError.http(let status, let body) where attempt == 0 && status == 422 && body.contains("SHA256") {
-                try validateSource(source)
-                message = "校验未通过，正在重新上传 \(file.relativePath)…"
+                try Task.checkCancellation()
+                guard let source = sourceByPath[file.relativePath] else { throw KeepsAPIError.invalidResponse }
+                group.addTask { try await self.uploadFile(file, batchID: batch.id, source: source) }
+                running += 1
             }
+            while try await group.next() != nil {}
         }
-        activeFileID = nil
+        try Task.checkCancellation()
+        isFinishing = true
+        do { try persist() }
+        catch {
+            isFinishing = false
+            throw error
+        }
+        message = "全部文件已保存到 NAS，可以断开来源设备。NAS 正在查重、发布并生成缩略图…"
     }
 
-    private func match(_ files: [KeepsImportBatch.File], batchID: UUID, sourceByPath: [String: ImportSourceFile]) async throws -> KeepsImportBatch {
-        guard let first = files.first else { throw KeepsAPIError.invalidResponse }
-        let originals = try files.map { file -> ImportSourceFile in
-            guard let source = sourceByPath[file.relativePath] else { throw KeepsAPIError.invalidResponse }
+    private func recordUploadBytes(_ bytes: Int64, requestID: UUID) {
+        guard let previous = uploadProgress[requestID], bytes > previous else { return }
+        uploadProgress[requestID] = bytes
+        sentBytes += bytes - previous
+    }
+
+    private func uploadFile(_ file: KeepsImportBatch.File, batchID: UUID, source: ImportSourceFile) async throws {
+        try Task.checkCancellation()
+        let requestID = UUID()
+        uploadProgress[requestID] = 0
+        defer { uploadProgress.removeValue(forKey: requestID) }
+        do {
             try validateSource(source)
-            return source
-        }
-        message = "正在匹配 \(first.relativePath) 及关联文件…"
-        activeFileID = first.id
-        let hashTask = Task.detached(priority: .userInitiated) {
-            let hashed = try zip(files, originals).map { file, source in
-                KeepsImportFile(id: file.id, relativePath: file.relativePath, size: file.size, sha256: try ImportSource.hash(source.url).1)
+            message = "正在上传 \(file.relativePath)…"
+            try await client.uploadImportFile(batchID: batchID, fileID: file.id, source: source.url) { [weak self] bytes in
+                Task { @MainActor [weak self] in
+                    self?.recordUploadBytes(min(bytes, file.size), requestID: requestID)
+                }
             }
-            let ids = Set(try originals.compactMap { try ImportSource.sidecarPhotoID($0.url) })
-            guard ids.count <= 1 else {
-                throw NSError(domain: "KeepsImport", code: 6, userInfo: [NSLocalizedDescriptionKey: "这组照片的 XMP 含有不同的照片身份，请核对后重试。"])
-            }
-            return (hashed, ids.first)
+            try validateSource(source)
+            recordUploadBytes(file.size, requestID: requestID)
+            completedFiles += 1
+        } catch {
+            sentBytes -= uploadProgress[requestID] ?? 0
+            try Task.checkCancellation()
+            throw UploadFailure(path: file.relativePath, cause: error)
         }
-        let (hashed, photoID) = try await withTaskCancellationHandler { try await hashTask.value } onCancel: { hashTask.cancel() }
-        for source in originals { try validateSource(source) }
-        let matched = try await client.matchImportFiles(batchID: batchID, fileID: first.id, files: hashed, photoID: photoID)
-        for source in originals { try validateSource(source) }
-        guard Set(matched.files.map(\.id)) == Set(files.map(\.id)) else { throw KeepsAPIError.invalidResponse }
-        activeFileID = nil
-        return matched
     }
 
     private func updateProgress(_ status: KeepsImportFinish) {
@@ -397,33 +372,33 @@ final class ImportStore: ObservableObject {
     }
 
     private func runMediaPipeline(id: UUID) async throws {
-        try await withThrowingTaskGroup(of: Bool.self) { group in
-            for _ in 0..<2 {
-                group.addTask { try await self.consumeMedia(id: id); return false }
-            }
-            group.addTask { try await self.pollProgress(id: id); return true }
-            defer { group.cancelAll() }
-            while let finished = try await group.next() {
-                if finished { break }
-            }
+        try await client.heartbeatImport(id: id, workerID: workerID)
+        let initial: KeepsImportFinish?
+        do {
+            initial = try await client.finishImport(id: id)
+        } catch let error as URLError where Self.isConnectionInterrupted(error) {
+            report(error)
+            initial = nil
         }
+        if let initial { try applyFinish(initial) }
+        if !isComplete { try await processMediaAndPoll(id: id, submit: initial?.status == "uploading") }
         mediaTasks = []
         try FileManager.default.removeItem(at: checkpointURL)
         onCompletion?()
         message = "导入完成：\(fileCount - skippedFiles) 个文件，跳过 \(skippedFiles) 个重复文件。元数据与缩略图已就绪。"
     }
 
-    private func pollProgress(id: UUID) async throws {
-        while !isFinishing {
-            try Task.checkCancellation()
-            let status = try await client.importFinishStatus(id: id)
-            updateProgress(status)
-            if status.status == "failed" {
-                throw NSError(domain: "KeepsImport", code: 3, userInfo: [NSLocalizedDescriptionKey: status.error ?? "NAS 导入失败，请重试此批次。"])
+    private func processMediaAndPoll(id: UUID, submit: Bool) async throws {
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            for _ in 0..<2 {
+                group.addTask { try await self.consumeMedia(id: id); return false }
             }
-            if !isFinishing { try await Task.sleep(for: .seconds(1)) }
+            group.addTask { try await self.pollFinish(id: id, submit: submit); return true }
+            defer { group.cancelAll() }
+            while let finished = try await group.next() {
+                if finished { break }
+            }
         }
-        try await finish(id: id)
     }
 
     private func nextMediaTask(id: UUID) async throws -> KeepsWorkerTask? {
@@ -528,36 +503,53 @@ final class ImportStore: ObservableObject {
         return true
     }
 
-    private func finish(id: UUID) async throws {
-        var submit = true
+    private static func isConnectionInterrupted(_ error: URLError) -> Bool {
+        [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(error.code)
+    }
+
+    private func applyFinish(_ status: KeepsImportFinish) throws {
+        updateProgress(status)
+        errorMessage = nil
+        let accepted = ["publishing", "indexing", "thumbnails", "repairing", "finished"].contains(status.status)
+        if accepted != finishAccepted {
+            finishAccepted = accepted
+            try persist()
+        }
+        switch status.status {
+        case "finished":
+            guard status.job != nil || status.skippedFiles == fileCount else { throw KeepsAPIError.invalidResponse }
+            job = status.job
+            isComplete = true
+        case "repairing":
+            message = "NAS 正在从已校验的来源副本恢复照片…"
+        case "indexing":
+            message = "可以断开来源设备。正在提取元数据：\(indexedFiles) / \(indexTotal)"
+        case "thumbnails":
+            message = "可以断开来源设备。正在生成缩略图：\(thumbnailCompleted) / \(thumbnailTotal)"
+        case "failed":
+            throw NSError(domain: "KeepsImport", code: 3, userInfo: [NSLocalizedDescriptionKey: status.error ?? "NAS 导入失败，请重试此批次。"])
+        case "uploading":
+            break
+        case "publishing":
+            if let planned = status.plannedFiles, planned < status.totalFiles {
+                message = "可以断开来源设备。NAS 正在查重和命名：\(planned) / \(status.totalFiles)。"
+            } else {
+                message = "可以断开来源设备。NAS 正在发布文件：\(status.completedFiles) / \(status.totalFiles)。"
+            }
+        default:
+            throw KeepsAPIError.invalidResponse
+        }
+    }
+
+    private func pollFinish(id: UUID, submit: Bool) async throws {
+        var submit = submit
         while !isComplete {
             try Task.checkCancellation()
             do {
                 let status = try await (submit ? client.finishImport(id: id) : client.importFinishStatus(id: id))
-                submit = false
-                updateProgress(status)
-                errorMessage = nil
-                switch status.status {
-                case "finished":
-                    guard status.job != nil || status.skippedFiles == fileCount else { throw KeepsAPIError.invalidResponse }
-                    job = status.job
-                    isComplete = true
-                case "repairing":
-                    message = "NAS 正在从已校验的来源副本恢复照片…"
-                case "indexing":
-                    message = "正在提取元数据：\(indexedFiles) / \(indexTotal)"
-                case "thumbnails":
-                    message = "正在生成缩略图：\(thumbnailCompleted) / \(thumbnailTotal)"
-                case "failed":
-                    throw NSError(domain: "KeepsImport", code: 3, userInfo: [NSLocalizedDescriptionKey: status.error ?? "NAS 导入失败，请重试此批次。"])
-                case "uploading":
-                    submit = true
-                case "publishing":
-                    message = "NAS 正在提交文件：\(status.completedFiles) / \(status.totalFiles)。"
-                default:
-                    throw KeepsAPIError.invalidResponse
-                }
-            } catch let error as URLError where [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(error.code) {
+                try applyFinish(status)
+                submit = status.status == "uploading"
+            } catch let error as URLError where Self.isConnectionInterrupted(error) {
                 submit = false
                 report(error)
                 message = "连接暂时中断，正在恢复查询同一导入批次。NAS 已接收的任务会继续运行。"
