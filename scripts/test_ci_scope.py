@@ -23,6 +23,13 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(all(ci_scope.affected(['.github/workflows/ci.yml']).values()))
         self.assertTrue(all(ci_scope.affected(['scripts/testflight.sh']).values()))
 
+    def test_release_workflows_only_select_their_platform(self):
+        nas = ci_scope.affected(['.github/workflows/release-nas.yml'])
+        self.assertEqual([group for group, enabled in nas.items() if enabled], ['server', 'python'])
+        ios = ci_scope.affected(['.github/workflows/release-ios.yml'])
+        self.assertEqual([group for group, enabled in ios.items() if enabled], ['ios'])
+        self.assertFalse(any(ci_scope.affected(['.github/workflows/codeql.yml']).values()))
+
     def test_rename_covers_removed_and_added_paths(self):
         result = ci_scope.affected(['macos/old.swift', 'ios/new.swift'])
         self.assertTrue(result['macos'] and result['ios'])
