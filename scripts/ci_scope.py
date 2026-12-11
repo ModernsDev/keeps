@@ -6,6 +6,14 @@ import subprocess
 from pathlib import Path
 
 GROUPS = ('server', 'python', 'shared', 'macos', 'ios')
+# These workflows never run inside CI; each only concerns the platform it releases or scans.
+WORKFLOWS = {
+    '.github/workflows/release-nas.yml': ('server', 'python'),
+    '.github/workflows/release-macos.yml': ('macos',),
+    '.github/workflows/release-ios.yml': ('ios',),
+    '.github/workflows/codeql.yml': (),
+    '.github/workflows/codeql-swift.yml': (),
+}
 
 
 def affected(paths):
@@ -13,7 +21,9 @@ def affected(paths):
     for path in paths:
         if path.endswith('.md') or path.startswith('docs/'):
             continue
-        if path.startswith('server/') or path.startswith('deploy/'):
+        if path in WORKFLOWS:
+            selected.update(WORKFLOWS[path])
+        elif path.startswith('server/') or path.startswith('deploy/'):
             selected.update(('server', 'python'))
         elif path.startswith('control_plane/'):
             selected.add('python')
