@@ -64,11 +64,11 @@ class AIRuntimePackagingTests(unittest.TestCase):
                                             capture_output=True).returncode, 0)
             helpers = root / "Helpers"
             helpers.mkdir()
-            copy = next(line for line in SCRIPT.read_text().splitlines()
-                        if line.startswith("/usr/bin/ditto "))
-            arguments = [part.replace("$DARKTABLE_APP", str(source)).replace("$HELPERS_DIR", str(helpers))
-                         for part in shlex.split(copy)]
-            subprocess.run(arguments, check=True, capture_output=True)
+            for line in SCRIPT.read_text().splitlines():
+                if line.startswith(("/usr/bin/ditto ", "/usr/bin/xattr ")):
+                    arguments = [part.replace("$DARKTABLE_APP", str(source)).replace("$HELPERS_DIR", str(helpers))
+                                 for part in shlex.split(line)]
+                    subprocess.run(arguments, check=True, capture_output=True)
             copied = helpers / "darktable.app/Contents/Resources/module.la"
             self.assertEqual(copied.read_bytes(), metadata.read_bytes())
             self.assertNotEqual(subprocess.run(["codesign", "--verify", str(copied)],
