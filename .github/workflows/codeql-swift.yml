@@ -14,6 +14,7 @@ permissions:
 jobs:
   analyze:
     name: Analyze (swift)
+    # CodeQL cannot trace Swift builds on macOS 27 / Xcode 27 or analyze Swift 6.4.
     runs-on: macos-15
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer

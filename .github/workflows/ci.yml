@@ -37,7 +37,7 @@ jobs:
 
   checks:
     name: Repository and release scripts
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -109,9 +109,9 @@ jobs:
     name: Shared Swift
     needs: scope
     if: needs.scope.outputs.shared == 'true'
-    runs-on: macos-15
+    runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -119,18 +119,18 @@ jobs:
         with:
           path: |
             shared/.build
-          key: swift-shared-${{ runner.os }}-${{ runner.arch }}-xcode26.3-${{ hashFiles('shared/**/*.swift', 'shared/Package.resolved') }}
+          key: swift-shared-${{ runner.os }}-${{ runner.arch }}-xcode27.2-${{ hashFiles('shared/**/*.swift', 'shared/Package.resolved') }}
           restore-keys: |
-            swift-shared-${{ runner.os }}-${{ runner.arch }}-xcode26.3-
+            swift-shared-${{ runner.os }}-${{ runner.arch }}-xcode27.2-
       - run: swift test --package-path shared
 
   macos:
     name: macOS
     needs: scope
     if: needs.scope.outputs.macos == 'true'
-    runs-on: macos-15
+    runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -152,7 +152,7 @@ jobs:
         with:
           path: |
             ${{ steps.swiftpm.outputs.macos }}/PhotoAssetManager
-            ${{ steps.swiftpm.outputs.macos }}/PhotoAssetManagerPackageTests.xctest
+            ${{ steps.swiftpm.outputs.macos }}/PhotoAssetManagerTests.xctest
             ${{ steps.swiftpm.outputs.macos }}/KeepsAPI_KeepsAPI.bundle
           key: swiftpm-macos-products-${{ runner.arch }}-${{ steps.swiftpm.outputs.identity }}-${{ steps.swiftpm.outputs.macos_inputs }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -160,7 +160,7 @@ jobs:
         with:
           path: |
             ${{ steps.swiftpm.outputs.color }}/keeps-color-mcp
-            ${{ steps.swiftpm.outputs.color }}/KeepsColorToolsPackageTests.xctest
+            ${{ steps.swiftpm.outputs.color }}/KeepsColorCoreTests.xctest
           key: swiftpm-color-products-${{ runner.arch }}-${{ steps.swiftpm.outputs.identity }}-${{ steps.swiftpm.outputs.color_inputs }}
       - run: swift test --package-path macos --arch arm64 ${{ steps.macos-products.outputs.cache-hit == 'true' && '--skip-build' || '' }}
       - run: swift test --package-path macos/ColorTools --arch arm64 ${{ steps.color-products.outputs.cache-hit == 'true' && '--skip-build' || '' }}
@@ -172,18 +172,18 @@ jobs:
     name: macOS Xcode build
     needs: scope
     if: needs.scope.outputs.macos == 'true'
-    runs-on: macos-15
+    runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .build/xcode-macos-ci
-          key: xcode-macos-${{ runner.os }}-${{ runner.arch }}-xcode26.3-${{ hashFiles('macos/**/*.swift', 'macos/**/Package.resolved', 'shared/**/*.swift', 'shared/Package.resolved', 'macos/**/*.pbxproj', 'macos/Version.xcconfig') }}
+          key: xcode-macos-${{ runner.os }}-${{ runner.arch }}-xcode27.2-${{ hashFiles('macos/**/*.swift', 'macos/**/Package.resolved', 'shared/**/*.swift', 'shared/Package.resolved', 'macos/**/*.pbxproj', 'macos/Version.xcconfig') }}
           restore-keys: |
-            xcode-macos-${{ runner.os }}-${{ runner.arch }}-xcode26.3-
+            xcode-macos-${{ runner.os }}-${{ runner.arch }}-xcode27.2-
       - name: Build macOS Xcode app
         run: xcodebuild -project macos/Keeps.xcodeproj -scheme Keeps -configuration Debug -destination 'generic/platform=macOS' -derivedDataPath .build/xcode-macos-ci CODE_SIGNING_ALLOWED=NO build
 
@@ -191,27 +191,27 @@ jobs:
     name: iOS
     needs: scope
     if: needs.scope.outputs.ios == 'true'
-    runs-on: macos-15
+    runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ios/.build
-          key: swift-ios-${{ runner.os }}-${{ runner.arch }}-xcode26.3-${{ hashFiles('ios/**/*.swift', 'ios/**/Package.resolved', 'shared/**/*.swift', 'shared/Package.resolved') }}
+          key: swift-ios-${{ runner.os }}-${{ runner.arch }}-xcode27.2-${{ hashFiles('ios/**/*.swift', 'ios/**/Package.resolved', 'shared/**/*.swift', 'shared/Package.resolved') }}
           restore-keys: |
-            swift-ios-${{ runner.os }}-${{ runner.arch }}-xcode26.3-
+            swift-ios-${{ runner.os }}-${{ runner.arch }}-xcode27.2-
       - run: swift test --package-path ios
 
   ios_xcode:
     name: iOS Simulator build
     needs: scope
     if: needs.scope.outputs.ios == 'true'
-    runs-on: macos-15
+    runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
