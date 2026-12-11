@@ -41,11 +41,11 @@ jobs:
     outputs:
       build: ${{ steps.version.outputs.build }}
       version: ${{ steps.version.outputs.version }}
-    runs-on: macos-15
+    runs-on: xcode-27
     environment: macos-testflight
     timeout-minutes: 90
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       CI_RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
