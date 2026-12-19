@@ -21,7 +21,7 @@ struct ZoomablePhotoView: View {
             KeepsPreviewImage(asset: asset, configuration: configuration)
             if let image {
                 PhotoCanvas(image: editingExposure ? image : (original ?? image),
-                    logicalSize: asset.standard.map { CGSize(width: $0.width, height: $0.height) },
+                    fullLongEdge: asset.standard.map { CGFloat(max($0.width, $0.height)) },
                     needsOriginal: { if !editingExposure { needsOriginal = true } })
             }
         }
@@ -123,10 +123,10 @@ struct ZoomablePhotoView: View {
 
 private struct PhotoCanvas: NSViewRepresentable {
     let image: CGImage
-    let logicalSize: CGSize?
+    let fullLongEdge: CGFloat?
     let needsOriginal: () -> Void
     func makeNSView(context: Context) -> PhotoCanvasView {
-        PhotoCanvasView(image: image, logicalSize: logicalSize)
+        PhotoCanvasView(image: image, fullLongEdge: fullLongEdge)
     }
     func updateNSView(_ view: PhotoCanvasView, context: Context) {
         view.needsOriginal = needsOriginal
@@ -136,17 +136,22 @@ private struct PhotoCanvas: NSViewRepresentable {
 
 final class PhotoCanvasView: NSView {
     private var image: CGImage
-    private let logicalSize: CGSize?
+    private let fullLongEdge: CGFloat?
     var needsOriginal: (() -> Void)?
-    private var imageSize: CGSize { logicalSize ?? CGSize(width: image.width, height: image.height) }
+    // 服务端宽高是应用方向标记前的编码尺寸，只有长边可靠；比例必须取自已转正的图像。
+    private var imageSize: CGSize {
+        let width = CGFloat(image.width), height = CGFloat(image.height)
+        let scale = fullLongEdge.map { $0 / max(width, height) } ?? 1
+        return CGSize(width: width * scale, height: height * scale)
+    }
     private(set) var zoom: CGFloat = 1
     private(set) var offset = CGPoint.zero
     private var fitsWindow = true
     override var isFlipped: Bool { true }
 
-    init(image: CGImage, logicalSize: CGSize? = nil) {
+    init(image: CGImage, fullLongEdge: CGFloat? = nil) {
         self.image = image
-        self.logicalSize = logicalSize
+        self.fullLongEdge = fullLongEdge
         super.init(frame: .zero)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -155,7 +160,7 @@ final class PhotoCanvasView: NSView {
         min(bounds.width / imageSize.width, bounds.height / imageSize.height)
     }
     var pixelZoom: CGFloat { 1 / (window?.backingScaleFactor ?? 1) }
-    private var imageRect: CGRect {
+    var imageRect: CGRect {
         let size = CGSize(width: imageSize.width * zoom, height: imageSize.height * zoom)
         return CGRect(x: (bounds.width - size.width) / 2 + offset.x,
                       y: (bounds.height - size.height) / 2 + offset.y,
