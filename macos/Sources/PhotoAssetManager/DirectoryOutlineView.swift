@@ -19,11 +19,11 @@ struct DirectoryOutlineView: NSViewRepresentable {
         outline.outlineTableColumn = column
         outline.autoresizingMask = [.width]
         outline.headerView = nil
-        outline.rowHeight = 30
+        outline.rowHeight = 28
         outline.indentationPerLevel = 14
         outline.style = .plain
         outline.draggingDestinationFeedbackStyle = .none
-        outline.backgroundColor = NSColor(white: 0.17, alpha: 1)
+        outline.backgroundColor = WorkspaceStyle.panelColor
         outline.appearance = NSAppearance(named: .darkAqua)
         outline.allowsEmptySelection = true
         outline.allowsMultipleSelection = true
@@ -32,9 +32,8 @@ struct DirectoryOutlineView: NSViewRepresentable {
         outline.setDraggingSourceOperationMask([], forLocal: false)
         outline.dataSource = context.coordinator
         outline.delegate = context.coordinator
-        let scroll = NSScrollView()
+        let scroll = OverlayScrollView()
         scroll.hasVerticalScroller = true
-        scroll.scrollerStyle = .overlay
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.documentView = outline
@@ -123,7 +122,7 @@ struct DirectoryOutlineView: NSViewRepresentable {
             let rect = super.frameOfCell(atColumn: column, row: row)
             // 目录层级只缩进左侧，计数始终对齐侧栏右侧的同一条边线。
             let visibleWidth = enclosingScrollView?.contentSize.width ?? bounds.width
-            let rightEdge = visibleWidth - 14
+            let rightEdge = visibleWidth - 16
             let leftEdge = min(rect.origin.x, max(0, rightEdge - 100))
             return NSRect(x: leftEdge, y: rect.origin.y, width: max(0, rightEdge - leftEdge), height: rect.height)
         }
@@ -131,7 +130,7 @@ struct DirectoryOutlineView: NSViewRepresentable {
         override func frameOfOutlineCell(atRow row: Int) -> NSRect {
             var rect = super.frameOfOutlineCell(atRow: row)
             let visibleWidth = enclosingScrollView?.contentSize.width ?? bounds.width
-            rect.origin.x = min(rect.minX, max(0, visibleWidth - 114 - rect.width))
+            rect.origin.x = min(rect.minX, max(0, visibleWidth - 116 - rect.width))
             return rect
         }
 
@@ -144,6 +143,16 @@ struct DirectoryOutlineView: NSViewRepresentable {
         override func rightMouseDown(with event: NSEvent) {
             guard let menu = menu(for: event) else { return }
             NSMenu.popUpContextMenu(menu, with: event, for: self)
+        }
+    }
+
+    final class DirectoryRowView: NSTableRowView {
+        override var isEmphasized: Bool { get { false } set {} }
+
+        override func drawSelection(in dirtyRect: NSRect) {
+            WorkspaceStyle.selectionColor.setFill()
+            let width = (enclosingScrollView?.contentSize.width ?? bounds.width) - 8
+            NSBezierPath(roundedRect: NSRect(x: 0, y: 1, width: width, height: bounds.height - 2), xRadius: 6, yRadius: 6).fill()
         }
     }
 
@@ -172,12 +181,10 @@ struct DirectoryOutlineView: NSViewRepresentable {
             label.lineBreakMode = .byTruncatingMiddle
             label.font = .systemFont(ofSize: 12)
             label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            countLabel.font = .systemFont(ofSize: 11)
+            countLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
             countLabel.alignment = .right
-            countLabel.textColor = .secondaryLabelColor
             countLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
             countLabel.setContentHuggingPriority(.required, for: .horizontal)
-            countLabel.toolTip = "包含所有子目录的照片总数（当前目录照片数），数量相同时仅显示总数；不含回收站"
             icon.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
             spinner.style = .spinning
             spinner.controlSize = .small
@@ -200,8 +207,9 @@ struct DirectoryOutlineView: NSViewRepresentable {
             nameLabel.stringValue = directory.name
             nameLabel.textColor = hidden ? .secondaryLabelColor : .labelColor
             icon.contentTintColor = hidden ? .tertiaryLabelColor : .secondaryLabelColor
-            countLabel.textColor = hidden ? .tertiaryLabelColor : .secondaryLabelColor
-            countLabel.stringValue = directory.photoCountLabel
+            countLabel.textColor = NSColor(white: hidden ? 0.35 : 0.55, alpha: 1)
+            countLabel.stringValue = directory.photoCount.formatted()
+            countLabel.toolTip = "含子目录共 \(directory.photoCount.formatted()) 张，当前目录 \(directory.directPhotoCount?.formatted() ?? "—") 张；不含回收站"
             toolTip = directory.path + (hidden ? "（隐藏目录：仅进入此目录或其子目录时显示内容）" : "")
             icon.isHidden = loading
             spinner.isHidden = !loading
@@ -477,6 +485,8 @@ struct DirectoryOutlineView: NSViewRepresentable {
         }
 
         @objc private func retry(_ sender: RetryButton) { library.loadChildren(of: sender.path, refresh: true) }
+
+        func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? { DirectoryRowView() }
 
         func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
             if let item = item as? StatusNode {

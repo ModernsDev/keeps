@@ -165,6 +165,14 @@ import KeepsAPI
         #expect(store.lastError == nil)
     }
 
+    @Test func overlayScrollerSurvivesSystemPreferenceChange() async throws {
+        let scroll = OverlayScrollView()
+        scroll.hasVerticalScroller = true
+        NotificationCenter.default.post(name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
+        #expect(scroll.scrollerStyle == .overlay)
+        #expect(scroll.verticalScroller?.scrollerStyle == .overlay)
+    }
+
     @Test func directoryCountRemainsFullyVisibleWhenLongNameIsTruncated() throws {
         _ = NSApplication.shared
         let cell = DirectoryOutlineView.DirectoryCell(frame: NSRect(x: 0, y: 0, width: 160, height: 30))
@@ -352,7 +360,7 @@ import KeepsAPI
             outline.setFrameSize(NSSize(width: width, height: 400))
             for row in 0..<outline.numberOfRows {
                 let frame = outline.frameOfCell(atColumn: 0, row: row)
-                #expect(abs(frame.maxX - (width - 14)) < 0.5)
+                #expect(abs(frame.maxX - (width - 16)) < 0.5)
             }
         }
         #expect(outline.numberOfRows == 2)
@@ -404,7 +412,7 @@ import KeepsAPI
         scroll.layoutSubtreeIfNeeded()
         for row in 0..<outline.numberOfRows {
             let frame = outline.frameOfCell(atColumn: 0, row: row)
-            #expect(abs(frame.maxX - (scroll.contentSize.width - 14)) < 0.5)
+            #expect(abs(frame.maxX - (scroll.contentSize.width - 16)) < 0.5)
             #expect(frame.width >= 100)
             let cell = try #require(outline.view(atColumn: 0, row: row, makeIfNecessary: true) as? DirectoryOutlineView.DirectoryCell)
             cell.layoutSubtreeIfNeeded()
@@ -443,7 +451,7 @@ import KeepsAPI
         coordinator.update()
         let cell = try #require(coordinator.outlineView(outline, viewFor: nil, item: item) as? DirectoryOutlineView.DirectoryCell)
         #expect(!cell.spinner.isHidden)
-        #expect(cell.countLabel.stringValue == "0（—）")
+        #expect(cell.countLabel.stringValue == "0")
         #expect(store.directoryChildren["2026"] == nil)
         try await waitUntil { store.loadingDirectories.isEmpty }
         coordinator.update()
@@ -452,7 +460,7 @@ import KeepsAPI
         cell.configure(directory, loading: false)
         #expect(cell.spinner.isHidden)
         #expect(cell.icon.isHidden == false)
-        #expect(cell.countLabel.stringValue == "0（—）")
+        #expect(cell.countLabel.stringValue == "0")
         cell.configure(directory, loading: true)
         #expect(!cell.spinner.isHidden)
         cell.configure(directory, loading: false)
