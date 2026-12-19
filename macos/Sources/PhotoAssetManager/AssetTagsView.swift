@@ -17,14 +17,18 @@ struct AssetTagsView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("标签").font(.headline)
             if !asset.tags.isEmpty {
-                ForEach(asset.tags, id: \.self) { tag in
-                    HStack {
-                        Text(tag)
-                        Spacer()
-                        Button { remove(tag) } label: { Image(systemName: "xmark") }
-                            .buttonStyle(.borderless)
-                            .help("从所选照片移除标签“\(tag)”")
-                            .disabled(blocked)
+                TagFlowLayout(spacing: 6) {
+                    ForEach(asset.tags, id: \.self) { tag in
+                        HStack(spacing: 5) {
+                            Text(tag).lineLimit(1)
+                            Button { remove(tag) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
+                                .buttonStyle(.plain).foregroundStyle(.secondary)
+                                .help("从所选照片移除标签“\(tag)”")
+                                .accessibilityLabel("移除标签“\(tag)”")
+                                .disabled(blocked)
+                        }
+                        .font(.system(size: 11)).padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(WorkspaceStyle.field, in: Capsule())
                     }
                 }
             }
@@ -34,21 +38,24 @@ struct AssetTagsView: View {
                 Button("添加") { addDraft() }
                     .disabled(blocked || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            Menu("从标签库添加（\(vocabulary.count)）") {
-                ForEach(vocabulary, id: \.self) { tag in
-                    Button(tag) { append([tag]) }
+            HStack {
+                Menu("从标签库添加（\(vocabulary.count)）") {
+                    ForEach(vocabulary, id: \.self) { tag in
+                        Button(tag) { append([tag]) }
+                    }
                 }
+                .disabled(blocked || vocabulary.isEmpty)
+                Button("自动生成", systemImage: "sparkles") { generate() }
+                    .fixedSize()
+                    .disabled(blocked || ai.isBusy)
+                    .help("用设置中的 AI 账户分析所选照片，逐张追加标签并保存到标签库")
+                    .accessibilityLabel("自动生成标签")
             }
-            .disabled(blocked || vocabulary.isEmpty)
             if isLoadingLibrary { ProgressView("加载标签库…").controlSize(.small) }
             if let libraryError {
                 Text(libraryError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                 Button("重新加载标签库") { Task { await loadVocabulary() } }
             }
-            Button("自动生成标签", systemImage: "sparkles") { generate() }
-                .disabled(blocked || ai.isBusy)
-            Text("仅点击后分析所选照片，逐张追加标签并保存到标签库。使用设置中的 AI 账户。")
-                .font(.caption).foregroundStyle(.secondary)
         }
         .task(id: library.configuration) {
             vocabulary = []
@@ -121,6 +128,39 @@ struct AssetTagsView: View {
             let current = try await client.asset(id: id)
             guard await library.configuration == configuration else { throw CancellationError() }
             return try await client.updateAsset(id: id, patch: KeepsAssetPatch(tags: PhotoTagSuggestions.merging(current.tags, tags)))
+        }
+    }
+}
+
+private struct TagFlowLayout: Layout {
+    let spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? .infinity
+        let frames = frames(width: width, subviews: subviews)
+        return CGSize(width: proposal.width ?? (frames.map(\.maxX).max() ?? 0), height: frames.map(\.maxY).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (subview, frame) in zip(subviews, frames(width: bounds.width, subviews: subviews)) {
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func frames(width: CGFloat, subviews: Subviews) -> [CGRect] {
+        var origin = CGPoint.zero
+        var rowHeight: CGFloat = 0
+        return subviews.map { subview in
+            var size = subview.sizeThatFits(.unspecified)
+            size.width = min(size.width, width)
+            if origin.x > 0, origin.x + size.width > width {
+                origin = CGPoint(x: 0, y: origin.y + rowHeight + spacing)
+                rowHeight = 0
+            }
+            let frame = CGRect(origin: origin, size: size)
+            origin.x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+            return frame
         }
     }
 }

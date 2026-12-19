@@ -61,7 +61,7 @@ struct PhotoCropEditor: View {
                     }
                 }.keyboardShortcut(.defaultAction)
                     .disabled(unavailable || image == nil || session == nil || selection.width <= 0 || selection.height <= 0)
-            }.padding(.horizontal, 16).frame(height: 46).background(WorkspaceStyle.panel)
+            }.padding(.horizontal, 16).frame(height: 38).background(WorkspaceStyle.panel)
         }
             .task(id: "\(asset.id)|\(asset.standard?.version ?? "")|\(library.configuration?.baseURL.absoluteString ?? "")|\(library.configuration?.libraryID ?? "")|\(retry)") {
                 await loadImage()

@@ -19,6 +19,8 @@ struct ZoomablePhotoView: View {
     var body: some View {
         ZStack {
             KeepsPreviewImage(asset: asset, configuration: configuration)
+                .aspectRatio(JustifiedAssetGridLayout.aspectRatio(asset.gridPreview), contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             if let image {
                 PhotoCanvas(image: editingExposure ? image : (original ?? image),
                     fullLongEdge: asset.standard.map { CGFloat(max($0.width, $0.height)) },
@@ -189,7 +191,7 @@ final class PhotoCanvasView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedWhite: 0.15, alpha: 1).setFill()
+        WorkspaceStyle.canvasColor.setFill()
         bounds.fill()
         NSImage(cgImage: image, size: CGSize(width: image.width, height: image.height))
             .draw(in: imageRect, from: .zero, operation: .copy, fraction: 1,

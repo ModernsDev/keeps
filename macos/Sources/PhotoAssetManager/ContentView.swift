@@ -101,7 +101,7 @@ struct ContentView: View {
     private var libraryScreen: some View {
         VStack(spacing: 0) {
             topBar
-            Divider()
+            WorkspaceSeparator()
             if let client = library.client {
                 NASTasksView(client: client, library: library).id(ObjectIdentifier(client))
             }
@@ -116,11 +116,9 @@ struct ContentView: View {
                 }
                 .id(showsSidebar)
                 if showsInspector {
-                    Divider()
+                    WorkspaceSeparator(vertical: true)
                     inspector.frame(width: 292)
                 }
-                Divider()
-                inspectorRail
             }
         }
         .ignoresSafeArea(.container, edges: .top)
@@ -196,70 +194,95 @@ struct ContentView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 20) {
-            railButton("显示或隐藏目录", icon: "sidebar.left", selected: showsSidebar) { showsSidebar.toggle() }
-            Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Keeps").font(.system(size: 14, weight: .semibold)).foregroundStyle(.secondary)
-            Button {
-                guard let client = library.client else { return }
-                importTasks.configure(client) { library.refreshNavigation(); library.refresh(force: true) }
-                importTasks.prepareNewIfCompleted()
-                showsImport = true
-            } label: { Label("导入", systemImage: "square.and.arrow.down") }
-                .keyboardShortcut("i", modifiers: [.command, .shift])
-                .disabled(library.client == nil)
-            Button("重复照片", systemImage: "rectangle.on.rectangle") { showsDuplicateLocations = true }
-                .disabled(library.client == nil)
-            Spacer(minLength: 12)
-            HStack(spacing: 10) {
+        HStack(spacing: 4) {
+            iconButton("显示或隐藏目录", icon: "sidebar.left", selected: showsSidebar) { showsSidebar.toggle() }
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                locationLabel.lineLimit(1).truncationMode(.head).help(library.locationTitle)
+                if library.configuration != nil, library.lastError == nil, library.hasLoadedResults {
+                    Text("\(library.total.formatted()) 张").font(.system(size: 12)).monospacedDigit()
+                        .foregroundStyle(.secondary).fixedSize()
+                }
+            }.padding(.leading, 10)
+            Spacer(minLength: 16)
+            HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("搜索文件名、相机或标签", text: $library.query.q)
                     .textFieldStyle(.plain)
                 if !library.query.q.isEmpty {
                     Button { library.query.q = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).help("清除搜索")
+                        .buttonStyle(.plain).foregroundStyle(.secondary).help("清除搜索")
                 }
             }
-            .font(.system(size: 13)).padding(.horizontal, 12).frame(height: 32)
-            .background(WorkspaceStyle.field, in: RoundedRectangle(cornerRadius: 4))
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.08)))
-            .frame(maxWidth: 620)
-            Button { showsFilters.toggle() } label: { Image(systemName: "line.3.horizontal.decrease").frame(width: 28, height: 28) }
-                .buttonStyle(.plain).help("显示或隐藏筛选")
-            Button { library.refresh(force: true); library.refreshNavigation() } label: {
-                Image(systemName: "arrow.clockwise").frame(width: 28, height: 28)
-            }.buttonStyle(.plain).help("刷新资料库").disabled(library.client == nil)
-            SettingsLink { Image(systemName: "gearshape").frame(width: 28, height: 28) }
-                .buttonStyle(.plain).help("设置")
+            .font(.system(size: 12)).padding(.horizontal, 9).frame(height: 28)
+            .background(WorkspaceStyle.field, in: RoundedRectangle(cornerRadius: 7))
+            .frame(minWidth: 180, idealWidth: 260, maxWidth: 260)
+            iconButton("显示或隐藏筛选", icon: "line.3.horizontal.decrease", selected: showsFilters) { showsFilters.toggle() }
+            topBarSeparator
+            iconButton("导入", icon: "square.and.arrow.down") {
+                guard let client = library.client else { return }
+                importTasks.configure(client) { library.refreshNavigation(); library.refresh(force: true) }
+                importTasks.prepareNewIfCompleted()
+                showsImport = true
+            }
+            .keyboardShortcut("i", modifiers: [.command, .shift])
+            .disabled(library.client == nil)
+            iconButton("重复照片", icon: "rectangle.on.rectangle") { showsDuplicateLocations = true }
+                .disabled(library.client == nil)
+            iconButton("刷新资料库", icon: "arrow.clockwise") { library.refresh(force: true); library.refreshNavigation() }
+                .disabled(library.client == nil)
+            SettingsLink { Image(systemName: "gearshape") }
+                .buttonStyle(WorkspaceIconButtonStyle()).help("设置").accessibilityLabel("设置")
+            topBarSeparator
+            iconButton(aiEditingTitle, icon: "wand.and.stars") { openAIWorkspace() }
+                .disabled(!canStartAIEditing)
+                .accessibilityIdentifier("ai-editing-selected-photos")
+            iconButton("AI 筛片", icon: "photo.on.rectangle.angled") { showsCulling = true }
+                .disabled(!canStartAICulling)
+                .help(aiCullingHelp)
+                .accessibilityIdentifier("ai-culling-directory")
+            iconButton("照片信息", icon: "info.circle", selected: showsInspector) { showsInspector.toggle() }
         }
-        .padding(.leading, 84).padding(.trailing, 16).frame(height: 44).background(WorkspaceStyle.panel)
+        .padding(.leading, 84).padding(.trailing, 12).frame(height: 44).background(WorkspaceStyle.panel)
+    }
+
+    private var topBarSeparator: some View {
+        WorkspaceSeparator(vertical: true).frame(height: 16).padding(.horizontal, 6)
+    }
+
+    private var locationLabel: Text {
+        let title = library.locationTitle
+        let name = Text(title.components(separatedBy: " / ").last ?? title).font(.system(size: 14, weight: .semibold))
+        let parents = title.components(separatedBy: " / ").dropFirst().dropLast()
+        guard !parents.isEmpty else { return name }
+        let prefix = Text(parents.joined(separator: " / ") + " / ").font(.system(size: 14)).foregroundStyle(.secondary)
+        return Text("\(prefix)\(name)")
     }
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("资料库").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                .padding(.horizontal, 16).padding(.bottom, 8)
+            sidebarHeader("资料库")
             RestorePhotosDropTarget(library: library, highlighted: $restoreDropHighlighted) {
                 scopeButton("全部照片", count: library.counts?.all, trashed: false, picked: false)
                     .overlay {
                         if restoreDropHighlighted {
-                            RoundedRectangle(cornerRadius: 4).strokeBorder(WorkspaceStyle.accent, lineWidth: 2)
+                            RoundedRectangle(cornerRadius: 6).strokeBorder(WorkspaceStyle.accent, lineWidth: 2)
                                 .padding(.horizontal, 8).allowsHitTesting(false)
                         }
                     }
-            }.frame(height: 36)
+            }.frame(height: 30)
             scopeButton("精选", count: library.counts?.picked, trashed: false, picked: true)
             scopeButton("回收站", count: library.counts?.trashed, trashed: true, picked: false)
                 .contextMenu {
                     Button("清空 Keeps 回收站…", role: .destructive) { library.openRejectedTrash(emptyingTrash: true) }
                         .disabled(library.isOperationBlocking || library.isMutating || !library.isStartupReady)
                 }
-            Divider().padding(.vertical, 20).padding(.horizontal, 16)
+            sidebarHeader("目录").padding(.top, 18)
             if library.isLoadingNavigation && !library.isRefreshingDirectoryAfterTrash {
                 ProgressView().progressViewStyle(.linear)
                     .accessibilityLabel("正在读取目录")
                     .padding(.horizontal, 16).padding(.bottom, 8)
             }
-            DirectoryOutlineView(library: library).padding(.horizontal, 6)
+            DirectoryOutlineView(library: library).padding(.leading, 8)
             if let error = library.navigationError {
                 WorkspaceErrorView(title: "目录暂时不可用", details: error).padding(12)
                 Button("重试读取目录") { library.refreshNavigation() }.padding(.horizontal, 12)
@@ -270,14 +293,7 @@ struct ContentView: View {
 
     private var workspace: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text(library.locationTitle).font(.system(size: 18, weight: .semibold)).lineLimit(1).help(library.locationTitle)
-                Spacer(minLength: 8)
-                if library.configuration != nil, library.lastError == nil, library.hasLoadedResults {
-                    Text("\(library.total) 张照片").font(.system(size: 12)).foregroundStyle(.secondary)
-                }
-            }.padding(.horizontal, 16).frame(height: 52)
-            if showsFilters { filters; Divider() }
+            if showsFilters { filters; WorkspaceSeparator() }
             galleryContent.frame(maxWidth: .infinity, maxHeight: .infinity)
             if let error = library.lastError, !library.assets.isEmpty {
                 WorkspaceErrorView(title: "请求失败", details: error)
@@ -340,14 +356,14 @@ struct ContentView: View {
                     let rows = galleryRows(width: max(1, geometry.size.width - 2))
                     ScrollViewReader { proxy in
                         ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 1) {
+                            LazyVStack(alignment: .leading, spacing: JustifiedAssetGridLayout.spacing) {
                                 ForEach(rows, id: \.indices.lowerBound) { row in
-                                    VStack(alignment: .leading, spacing: 1) {
+                                    VStack(alignment: .leading, spacing: JustifiedAssetGridLayout.spacing) {
                                         if let day = row.day {
                                             Text(day).font(.headline).accessibilityAddTraits(.isHeader)
-                                                .padding(.horizontal, 12).padding(.vertical, 8)
+                                                .padding(.horizontal, 10).padding(.vertical, 8)
                                         }
-                                        HStack(spacing: 1) {
+                                        HStack(spacing: JustifiedAssetGridLayout.spacing) {
                                             ForEach(library.assets[row.indices]) { asset in
                                                 galleryTile(asset, height: row.height)
                                             }
@@ -450,11 +466,16 @@ struct ContentView: View {
                         if asset.flagState == "picked" { Image(systemName: "flag.fill") }
                         if asset.flagState == "rejected" { Image(systemName: "xmark") }
                         if asset.rating > 0 { Text(String(repeating: "★", count: max(0, min(asset.rating, 5)))) }
-                    }.font(.system(size: 10)).padding(5).background(.black.opacity(0.65)).padding(6)
+                    }.font(.system(size: 10)).foregroundStyle(.white)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(.black.opacity(0.6), in: Capsule()).padding(6)
                 }
             }
             .overlay {
-                Rectangle().strokeBorder(library.selectedIDs.contains(asset.id) ? WorkspaceStyle.accent : .clear, lineWidth: 2)
+                if library.selectedIDs.contains(asset.id) {
+                    Rectangle().strokeBorder(.black.opacity(0.5), lineWidth: 4)
+                    Rectangle().strokeBorder(WorkspaceStyle.accent, lineWidth: 3)
+                }
             }
             .contentShape(Rectangle())
             .overlay {
@@ -511,15 +532,17 @@ struct ContentView: View {
     }
 
     private var bottomBar: some View {
-        HStack(spacing: 16) {
-            railButton("网格视图", icon: "square.grid.2x2", selected: !detailMode) { returnToGallery() }
-            railButton("单张视图", icon: "rectangle", selected: detailMode) {
+        HStack(spacing: 14) {
+            HStack(spacing: 2) {
+                iconButton("网格视图", icon: "square.grid.2x2", selected: !detailMode) { returnToGallery() }
+                iconButton("单张视图", icon: "rectangle", selected: detailMode) {
                 if library.selectedAsset == nil, let first = library.assets.first { library.select(first.id, extending: false) }
                 detailMode = true
                 galleryFocused = true
             }.disabled(library.assets.isEmpty)
-            Divider().frame(height: 16)
+            }
             if detailMode, let asset = library.selectedAsset {
+                WorkspaceSeparator(vertical: true).frame(height: 16)
                 Button { assetToCrop = asset; galleryFocused = false } label: { Image(systemName: "crop") }
                     .buttonStyle(.plain).help("裁剪").accessibilityLabel("裁剪")
                     .disabled(adjustmentUnavailable(for: asset) || asset.standard == nil)
@@ -532,9 +555,9 @@ struct ContentView: View {
                 Button("180°") { geometryTasks.rotate(assetID: asset.id, quarterTurns: 2) }
                     .buttonStyle(.plain).help("旋转 180°").accessibilityLabel("旋转 180°")
                     .disabled(adjustmentUnavailable(for: asset))
-                Divider().frame(height: 16)
             }
             if !library.selectedIDs.isEmpty {
+                WorkspaceSeparator(vertical: true).frame(height: 16)
                 if library.query.trashed {
                     Button("恢复所选照片", systemImage: "arrow.uturn.backward") { library.restorePhotos(library.selectedIDs) }
                         .disabled(library.isMutating || library.isSelectingAll)
@@ -542,16 +565,16 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     ForEach(1...5, id: \.self) { rating in
                         Button { library.updateSelected(KeepsAssetPatch(rating: library.selectedAsset?.rating == rating ? 0 : rating)) } label: {
-                            Image(systemName: "star.fill").foregroundStyle(rating <= (library.selectedAsset?.rating ?? 0) ? WorkspaceStyle.text : Color(white: 0.4))
+                            Image(systemName: "star.fill").foregroundStyle(rating <= (library.selectedAsset?.rating ?? 0) ? WorkspaceStyle.text : Color(white: 0.36))
                         }.buttonStyle(.plain).help("\(rating) 星")
                     }
-                    Divider().frame(height: 18)
+                    WorkspaceSeparator(vertical: true).frame(height: 16).padding(.horizontal, 6)
                     Button { library.updateSelected(KeepsAssetPatch(flagState: library.selectedAsset?.flagState == "picked" ? "unflagged" : "picked")) } label: {
-                        Image(systemName: "flag.fill").foregroundStyle(library.selectedAsset?.flagState == "picked" ? WorkspaceStyle.text : Color(white: 0.4))
+                        Image(systemName: "flag.fill").foregroundStyle(library.selectedAsset?.flagState == "picked" ? WorkspaceStyle.text : Color(white: 0.36))
                     }.buttonStyle(.plain).help("留用")
                     Button { library.updateSelected(KeepsAssetPatch(flagState: library.selectedAsset?.flagState == "rejected" ? "unflagged" : "rejected")) } label: {
                         Image(systemName: "flag.slash.fill")
-                            .foregroundStyle(library.selectedAsset?.flagState == "rejected" ? WorkspaceStyle.text : Color(white: 0.4))
+                            .foregroundStyle(library.selectedAsset?.flagState == "rejected" ? WorkspaceStyle.text : Color(white: 0.36))
                             .padding(.horizontal, 8).padding(.vertical, 5)
                             .background(library.selectedAsset?.flagState == "rejected" ? WorkspaceStyle.field : Color.clear, in: RoundedRectangle(cornerRadius: 4))
                     }.buttonStyle(.plain)
@@ -560,7 +583,7 @@ struct ContentView: View {
                         .accessibilityAddTraits(library.selectedAsset?.flagState == "rejected" ? [.isSelected] : [])
                     Button { library.updateSelected(KeepsAssetPatch(flagState: "unflagged")) } label: {
                         Label("无状态", systemImage: "flag")
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.plain).fixedSize()
                         .help("清除所选照片的标记")
                 }.disabled(library.isMutating || library.isSelectingAll)
             }
@@ -574,26 +597,26 @@ struct ContentView: View {
             if library.isSelectingAll { Text("正在选择全部照片…").foregroundStyle(.secondary) }
             if (library.isLoading && !library.isCheckingRevision) || library.isMutating { ProgressView().controlSize(.small) }
             if !detailMode && !showsInspector {
-                Image(systemName: "square.grid.3x3").foregroundStyle(.secondary)
-                Slider(value: $thumbnailSize, in: 130...300).frame(width: 100).help("缩略图大小")
+                Image(systemName: "photo").font(.system(size: 9)).foregroundStyle(.secondary)
+                Slider(value: $thumbnailSize, in: 130...300).controlSize(.mini).frame(width: 110).help("缩略图大小")
                     .accessibilityLabel("缩略图大小")
+                Image(systemName: "photo").font(.system(size: 13)).foregroundStyle(.secondary)
             }
-        }.font(.system(size: 11)).padding(.horizontal, 20).frame(height: 46).background(WorkspaceStyle.panel)
+        }.font(.system(size: 11)).monospacedDigit().padding(.horizontal, 12).frame(height: 38).background(WorkspaceStyle.panel)
+            .overlay(alignment: .top) { WorkspaceSeparator() }
     }
 
     private var selectionSummary: String {
         if detailMode, let selected = library.selectedAsset,
            library.selectedIDs.count == 1,
            let index = library.assets.firstIndex(where: { $0.id == selected.id }) {
-            return "第 \(index + 1) / \(max(library.total, library.assets.count)) 张"
+            return "第 \((index + 1).formatted()) / \(max(library.total, library.assets.count).formatted()) 张"
         }
-        return library.selectedIDs.isEmpty ? "\(library.assets.count) / \(library.total) 张" : "已选 \(library.selectedIDs.count) 张"
+        return library.selectedIDs.isEmpty ? "" : "已选 \(library.selectedIDs.count.formatted()) 张"
     }
 
     private var inspector: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("信息").font(.system(size: 16, weight: .semibold)).padding(20)
-            Divider()
             if let asset = library.selectedAsset { AssetDetailView(asset: asset) }
             else {
                 VStack(spacing: 12) {
@@ -601,15 +624,6 @@ struct ContentView: View {
                     Text("选择照片以查看信息").font(.system(size: 12)).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            Divider()
-            VStack(spacing: 10) {
-                Button { openAIWorkspace() } label: {
-                    Label(aiEditingTitle, systemImage: "wand.and.stars").frame(maxWidth: .infinity)
-                }.disabled(!canStartAIEditing)
-                Button { showsCulling = true } label: {
-                    Label("AI 筛片", systemImage: "photo.on.rectangle.angled").frame(maxWidth: .infinity)
-                }.disabled(!canStartAICulling).help(aiCullingHelp)
-            }.padding(16)
         }.background(WorkspaceStyle.panel)
     }
 
@@ -637,66 +651,69 @@ struct ContentView: View {
         library.cullingDirectory == nil ? "请选择照片或目录" : "从选中的照片开始筛选所在目录"
     }
 
-    private var inspectorRail: some View {
-        VStack {
-            railButton("照片信息", icon: "info.circle", selected: showsInspector) { showsInspector.toggle() }
-            railButton(aiEditingTitle, icon: "wand.and.stars", selected: false) { openAIWorkspace() }
-                .disabled(!canStartAIEditing)
-                .accessibilityIdentifier("ai-editing-selected-photos")
-            railButton("AI 筛片", icon: "photo.on.rectangle.angled", selected: showsCulling) { showsCulling = true }
-                .disabled(!canStartAICulling)
-                .help(aiCullingHelp)
-                .accessibilityIdentifier("ai-culling-directory")
-            Spacer()
-        }.padding(.top, 18).frame(width: 48).background(WorkspaceStyle.panel)
+    private func iconButton(_ title: String, icon: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: icon) }
+            .buttonStyle(WorkspaceIconButtonStyle(selected: selected)).help(title).accessibilityLabel(title)
     }
 
-    private func railButton(_ title: String, icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon).font(.system(size: 17, weight: .regular))
-                .foregroundStyle(selected ? WorkspaceStyle.accent : WorkspaceStyle.text)
-                .frame(width: 30, height: 30)
-        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+    private func sidebarHeader(_ title: String) -> some View {
+        Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            .padding(.horizontal, 16).padding(.bottom, 6)
     }
 
     private var filters: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Picker("评分", selection: $library.query.minRating) {
-                    Text("全部评分").tag(0)
-                    ForEach(1...5, id: \.self) { Text("至少 \($0) 星").tag($0) }
-                }
-                if !library.query.trashed {
-                    Picker("排序", selection: $library.query.sort) {
-                        Text("拍摄时间倒序").tag("capture_desc")
-                        Text("拍摄时间正序").tag("capture_asc")
-                        Text("文件名").tag("filename")
-                        Text("评分倒序").tag("rating_desc")
-                    }
-                }
-            }.labelsHidden()
-            HStack {
-                TextField("按标签筛选", text: Binding(get: { library.query.tag ?? "" }, set: { library.query.tag = $0.isEmpty ? nil : $0 })).textFieldStyle(.roundedBorder)
-                if library.query.directory != nil {
-                    Toggle("含子目录", isOn: $library.query.recursive).toggleStyle(.checkbox)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) { filterPickers; filterFields.frame(minWidth: 220, maxWidth: 340); Spacer(minLength: 0) }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) { filterPickers; Spacer(minLength: 0) }
+                filterFields
+            }
+        }
+        .controlSize(.small).font(.system(size: 12))
+        .padding(.horizontal, 12).padding(.vertical, 8).background(WorkspaceStyle.panel)
+    }
+
+    @ViewBuilder private var filterPickers: some View {
+        Group {
+            Picker("评分", selection: $library.query.minRating) {
+                Text("全部评分").tag(0)
+                ForEach(1...5, id: \.self) { Text("至少 \($0) 星").tag($0) }
+            }
+            if !library.query.trashed {
+                Picker("排序", selection: $library.query.sort) {
+                    Text("拍摄时间倒序").tag("capture_desc")
+                    Text("拍摄时间正序").tag("capture_asc")
+                    Text("文件名").tag("filename")
+                    Text("评分倒序").tag("rating_desc")
                 }
             }
-        }.padding(12)
+        }.labelsHidden().fixedSize()
+    }
+
+    private var filterFields: some View {
+        HStack(spacing: 10) {
+            TextField("按标签筛选", text: Binding(get: { library.query.tag ?? "" }, set: { library.query.tag = $0.isEmpty ? nil : $0 }))
+                .textFieldStyle(.plain).padding(.horizontal, 8).frame(height: 22)
+                .background(WorkspaceStyle.field, in: RoundedRectangle(cornerRadius: 5))
+            if library.query.directory != nil {
+                Toggle("含子目录", isOn: $library.query.recursive).toggleStyle(.checkbox).fixedSize()
+            }
+        }
     }
 
     private func scopeButton(_ title: String, count: Int?, trashed: Bool, picked: Bool) -> some View {
         Button {
             library.showLibrary(trashed: trashed, picked: picked)
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Image(systemName: trashed ? "trash" : (picked ? "flag" : "photo.on.rectangle"))
                     .frame(width: 18).foregroundStyle(.secondary)
                 Text(title)
                 Spacer()
-                if let count { Text(String(count)).font(.system(size: 11)).foregroundStyle(.secondary) }
+                if let count { Text(count.formatted()).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary) }
             }
-            .font(.system(size: 13)).padding(.horizontal, 12).frame(height: 36)
-            .background(library.query.directory == nil && library.query.trashed == trashed && (library.query.flagState == "picked") == picked ? WorkspaceStyle.selection : .clear, in: RoundedRectangle(cornerRadius: 4))
+            .font(.system(size: 13)).padding(.horizontal, 8).frame(height: 30).contentShape(Rectangle())
+            .background(library.query.directory == nil && library.query.trashed == trashed && (library.query.flagState == "picked") == picked ? WorkspaceStyle.selection : .clear, in: RoundedRectangle(cornerRadius: 6))
         }.buttonStyle(.plain).padding(.horizontal, 8)
     }
 }
@@ -718,23 +735,32 @@ struct AssetDetailView: View {
     var asset: KeepsAsset
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                RemotePreview(asset: asset).frame(height: 164).background(WorkspaceStyle.canvas)
-                Text(asset.originalFilename).font(.headline).textSelection(.enabled)
-                if library.selectedIDs.count > 1 { Text("评分、标记及标签将应用于所选 \(library.selectedIDs.count) 张照片；底片设置仅作用于当前照片。").font(.caption).foregroundStyle(.secondary) }
-                Text([asset.cameraMake, asset.cameraModel, asset.lensModel].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.caption).textSelection(.enabled)
-                if let captureTime = asset.captureTime { Text(captureTime).font(.caption).foregroundStyle(.secondary) }
-                if let date = asset.deletionDate {
-                    Text("删除时间：\(date.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 16) {
+                RemotePreview(asset: asset)
+                    .aspectRatio(JustifiedAssetGridLayout.aspectRatio(asset.gridPreview), contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .frame(maxWidth: .infinity, maxHeight: 220)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(asset.originalFilename).font(.system(size: 14, weight: .semibold)).textSelection(.enabled)
+                    Group {
+                        let camera = [asset.cameraMake, asset.cameraModel, asset.lensModel].filter { !$0.isEmpty }.joined(separator: " · ")
+                        if !camera.isEmpty { Text(camera).textSelection(.enabled) }
+                        if let captureTime = asset.captureTime {
+                            Text(captureTime.prefix(16).replacingOccurrences(of: "T", with: " ")).monospacedDigit()
+                        }
+                        if let date = asset.deletionDate {
+                            Text("删除时间：\(date.formatted(date: .abbreviated, time: .shortened))")
+                        }
+                    }.font(.system(size: 11)).foregroundStyle(.secondary)
                 }
+                if library.selectedIDs.count > 1 { Text("评分、标记及标签将应用于所选 \(library.selectedIDs.count) 张照片；底片设置仅作用于当前照片。").font(.caption).foregroundStyle(.secondary) }
                 PhotoRatingControls(rating: asset.rating, flag: asset.flagState) { rating in
                     library.updateSelected(KeepsAssetPatch(rating: rating))
                 } setFlag: { flag in
                     library.updateSelected(KeepsAssetPatch(flagState: flag))
                 }
                 AssetTagsView(asset: asset)
-                Divider()
+                WorkspaceSeparator()
                 if let configuration = library.configuration {
                     KeepsAssetVersionsView(assetID: asset.id, revision: asset.updatedAt, configuration: configuration,
                         onSetNegative: { version in exposureTasks.setNegative(assetID: asset.id, contentHash: version.contentHash) },
@@ -742,10 +768,9 @@ struct AssetDetailView: View {
                         guard library.configuration == configuration else { return }
                         library.refresh(force: true)
                     }.id(asset.id.uuidString + configuration.baseURL.absoluteString + configuration.libraryID)
-                    Divider()
                 }
                 if asset.trashed { Button("从回收站恢复") { library.restorePhotos([asset.id]) } }
-            }.padding(18).disabled(library.isMutating)
+            }.padding(16).controlSize(.small).disabled(library.isMutating)
                 .background(OverlayScrollerConfiguration())
         }
         .font(.system(size: 12))
