@@ -677,7 +677,7 @@ fn jpeg_payload_hash(input: &mut impl Read, metadata: &Metadata) -> Result<Strin
                 length += count;
             }
             ensure!(length >= 4 && end_seen, "incomplete JPEG scan");
-            return Ok(format!("jpeg-v1:{:x}", digest.finalize()));
+            return Ok(format!("jpeg-v1:{}", hex(digest.finalize())));
         }
         ensure!(
             !matches!(marker[1], 0x00 | 0xd8 | 0xd9 | 0xff),
@@ -697,6 +697,14 @@ fn jpeg_payload_hash(input: &mut impl Read, metadata: &Metadata) -> Result<Strin
     }
 }
 
+pub fn hex(bytes: impl AsRef<[u8]>) -> String {
+    bytes
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file =
         File::open(path).with_context(|| format!("opening {} for hashing", path.display()))?;
@@ -711,7 +719,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         }
         digest.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex(digest.finalize()))
 }
 
 #[cfg(test)]

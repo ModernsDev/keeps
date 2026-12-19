@@ -89,7 +89,7 @@ pub fn router(app: Arc<AppState>) -> Router<Arc<AppState>> {
             .previews
             .keeps_root()
             .join("tmp/offline-rebuild")
-            .join(format!("{:x}", Sha256::digest(app.library_id.as_bytes()))),
+            .join(crate::media::hex(Sha256::digest(app.library_id.as_bytes()))),
         app,
         initialized: Mutex::new(false),
     });
@@ -514,7 +514,7 @@ impl Manager {
                 self.progress(status, "verifying", read as i64, length as i64)?;
             }
         }
-        status.sha256 = Some(format!("{:x}", hash.finalize()));
+        status.sha256 = Some(crate::media::hex(hash.finalize()));
         status.byte_count = Some(length as i64);
         fs::rename(work.path().join("library.tar"), dir.join("library.tar"))?;
         if let Some(replica) = &status.request.replica_id {
@@ -942,7 +942,7 @@ mod tests {
                 .previews
                 .keeps_root()
                 .join("tmp/offline-rebuild")
-                .join(format!("{:x}", Sha256::digest(app.library_id.as_bytes()))),
+                .join(crate::media::hex(Sha256::digest(app.library_id.as_bytes()))),
             app,
             initialized: Mutex::new(false),
         }
@@ -1464,7 +1464,10 @@ mod tests {
         assert_eq!(status.state, "ready");
         assert_eq!(status.revision, Some(expected));
         let bytes = fs::read(manager.directory(&status.id)?.join("library.tar"))?;
-        assert_eq!(status.sha256, Some(format!("{:x}", Sha256::digest(&bytes))));
+        assert_eq!(
+            status.sha256,
+            Some(crate::media::hex(Sha256::digest(&bytes)))
+        );
         let mut archive = tar::Archive::new(&bytes[..]);
         let mut entries = archive.entries()?;
         let mut entry = entries.next().unwrap()?;

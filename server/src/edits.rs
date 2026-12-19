@@ -434,8 +434,8 @@ fn persist_instructions(s: &AppState, lib: &str, id: &str, request: &str, xml: &
     use sha2::{Digest, Sha256};
     use std::io::Write;
     let key = format!(
-        "edits/{:x}/{}/{}.xmp",
-        Sha256::digest(lib.as_bytes()),
+        "edits/{}/{}/{}.xmp",
+        crate::media::hex(Sha256::digest(lib.as_bytes())),
         uuid::Uuid::parse_str(id)?,
         uuid::Uuid::parse_str(request)?
     );
