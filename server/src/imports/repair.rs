@@ -122,7 +122,7 @@ async fn upload(
             hash.update(&bytes);
         }
     }
-    if size != file.input.size || format!("{:x}", hash.finalize()) != source_hash {
+    if size != file.input.size || crate::media::hex(hash.finalize()) != source_hash {
         return Err(invalid("repair upload does not match camera SHA256 and size").into());
     }
     writer.sync_all().await.map_err(anyhow::Error::from)?;
@@ -384,7 +384,7 @@ mod tests {
         fs::write(&output, b"damaged!")?;
         fs::write(root.join("photo.xmp"), b"permanent-photo-identity")?;
         let old_hash = crate::media::sha256_file(&output)?;
-        let source_hash = format!("{:x}", Sha256::digest(b"original"));
+        let source_hash = crate::media::hex(Sha256::digest(b"original"));
         fs::write(
             staged(&root, &batch.id, &batch.files[0].input.id, &source_hash),
             b"original",
@@ -567,7 +567,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-keeps-source-sha256",
-            format!("{:x}", Sha256::digest(b"original")).parse()?,
+            crate::media::hex(Sha256::digest(b"original")).parse()?,
         );
         assert!(
             super::super::upload(

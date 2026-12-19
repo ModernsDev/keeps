@@ -32,7 +32,7 @@ import CryptoKit
     private let runner = AIEditingProcess()
     private var home: URL { root.appendingPathComponent("codex", isDirectory: true) }
     private var executable: URL { codeRuntime.appendingPathComponent("codex") }
-    private let model = "gpt-6-luna"
+    private let model = "gpt-6.3-astra"
 
     init(root: URL? = nil, runtime: URL? = nil, defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -451,7 +451,7 @@ import CryptoKit
             arguments += ["--disable", feature]
         }
         arguments += ["--enable", "skip_host_skill_discovery"]
-        for setting in ["cli_auth_credentials_store=\"file\"", "forced_login_method=\"chatgpt\"", "model_reasoning_effort=\"high\"", "web_search=\"disabled\"", "project_doc_max_bytes=0"] {
+        for setting in ["cli_auth_credentials_store=\"file\"", "forced_login_method=\"chatgpt\"", "model_reasoning_effort=\"low\"", "web_search=\"disabled\"", "project_doc_max_bytes=0"] {
             arguments += ["-c", setting]
         }
         return arguments

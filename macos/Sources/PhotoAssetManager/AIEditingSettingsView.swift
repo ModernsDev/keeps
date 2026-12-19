@@ -155,7 +155,7 @@ private struct AIEditingUsageView: View {
                     Text("\(today.unknown) 次运行尚未报告用量，合计可能不完整。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Text("按 GPT-6 Luna Standard 短上下文价格估算，不代表 ChatGPT 账户账单。日志不提供逐请求上下文档位，长上下文实际等价费用可能更高。")
+                Text("按 GPT-6.3 Astra Standard 短上下文价格估算，不代表 ChatGPT 账户账单。日志不提供逐请求上下文档位，长上下文实际等价费用可能更高。")
                     .font(.caption).foregroundStyle(.secondary)
                 Text("每百万 tokens：输入 $0.10、缓存输入 $0.01、缓存写入 $0.125、输出 $0.50。费率核对：2026-10-08；每次运行保留当时费率。")
                     .font(.caption).foregroundStyle(.secondary)

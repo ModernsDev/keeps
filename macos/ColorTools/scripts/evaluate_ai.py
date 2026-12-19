@@ -17,7 +17,7 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--codex-home", type=Path, required=True)
     parser.add_argument("--account-email", required=True)
-    parser.add_argument("--model", default="gpt-6-luna")
+    parser.add_argument("--model", default="gpt-6.3-astra")
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()
     dedicated_home = args.codex_home.resolve()
@@ -55,7 +55,7 @@ def main():
     command += ["--enable", "skip_host_skill_discovery"]
     settings = {
         "cli_auth_credentials_store": "file", "forced_login_method": "chatgpt",
-        "model_reasoning_effort": "high", "web_search": "disabled", "project_doc_max_bytes": 0,
+        "model_reasoning_effort": "low", "web_search": "disabled", "project_doc_max_bytes": 0,
         "mcp_servers.keeps_color.required": True,
         "mcp_servers.keeps_color.default_tools_approval_mode": "auto",
         "mcp_servers.keeps_color.command": str(args.helper.resolve()),

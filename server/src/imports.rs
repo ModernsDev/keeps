@@ -916,7 +916,7 @@ async fn upload(
             hash.update(&bytes);
         }
     }
-    let received_sha256 = format!("{:x}", hash.finalize());
+    let received_sha256 = crate::media::hex(hash.finalize());
     if size != file.input.size
         || source_hash
             .as_ref()
@@ -1808,7 +1808,7 @@ mod tests {
 
     fn fixture_original(store: &Store, path: &FsPath) -> String {
         let bytes = std::fs::read(path).unwrap();
-        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let digest = crate::media::hex(Sha256::digest(&bytes));
         let name = path.file_name().unwrap().to_str().unwrap();
         let role = if crate::media::is_raw(path) {
             "raw_original"
@@ -1843,7 +1843,7 @@ mod tests {
                     id: uuid::Uuid::new_v4().to_string(),
                     relative_path: (*path).into(),
                     size: 8,
-                    sha256: Some(format!("{:x}", Sha256::digest(b"original"))),
+                    sha256: Some(crate::media::hex(Sha256::digest(b"original"))),
                 })
                 .collect(),
         }
@@ -2231,7 +2231,7 @@ mod tests {
         state.jobs.add_folder("lib", ".")?;
         let mut input = structure_input(state.jobs.root(), &["clip.MP4"], false);
         input.files[0].size = bytes.len() as u64;
-        input.files[0].sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
+        input.files[0].sha256 = Some(crate::media::hex(Sha256::digest(&bytes)));
         let batch = prepare(&state.jobs, "lib", input)?;
         reserve_compute(&state.store, "lib", &batch, Some("mac"))?;
         let leases: i64 = state.store.lock()?.query_row(
@@ -3513,7 +3513,7 @@ mod tests {
                     "lib",
                     &id,
                     jobs.root().join("IMG.xmp").to_str().unwrap(),
-                    &format!("{:x}", Sha256::digest(data)),
+                    &crate::media::hex(Sha256::digest(data)),
                     "sidecar",
                     false,
                 )
@@ -3532,7 +3532,7 @@ mod tests {
                     id: uuid::Uuid::new_v4().to_string(),
                     relative_path: format!("card/{name}"),
                     size: data.len() as u64,
-                    sha256: enabled.then(|| format!("{:x}", Sha256::digest(data))),
+                    sha256: enabled.then(|| crate::media::hex(Sha256::digest(data))),
                 })
                 .collect();
             let input = Prepare {
@@ -3580,7 +3580,7 @@ mod tests {
                 id: uuid::Uuid::new_v4().to_string(),
                 relative_path: (*name).into(),
                 size: 8,
-                sha256: Some(format!("{:x}", Sha256::digest(b"original"))),
+                sha256: Some(crate::media::hex(Sha256::digest(b"original"))),
             })
             .collect();
         let error = prepare(

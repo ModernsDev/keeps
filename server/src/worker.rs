@@ -425,7 +425,7 @@ fn plan_sidecar_write(
             .context("new XMP needs metadata")?
             .source,
     )?;
-    let hash = format!("{:x}", Sha256::digest(&packet));
+    let hash = crate::media::hex(Sha256::digest(&packet));
     let write = SidecarWrite {
         previous_hash,
         hash,

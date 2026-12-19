@@ -947,8 +947,8 @@ mod tests {
         let retire = jobs.root().join("gallery/photo.jpg");
         let untouched = jobs.root().join("gallery/other.jpg");
         let root = "12345678-1234-1234-1234-123456789012";
-        let winner = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(b"keep-jpg"));
-        let loser = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(b"lose-jpg"));
+        let winner = crate::media::hex(<sha2::Sha256 as sha2::Digest>::digest(b"keep-jpg"));
+        let loser = crate::media::hex(<sha2::Sha256 as sha2::Digest>::digest(b"lose-jpg"));
         let id = photo(&store, &keep, &winner, Some(root))?;
         assert_eq!(photo(&store, &retire, &loser, Some(root))?, id);
         fs::write(&keep, b"keep-jpg")?;
@@ -1056,8 +1056,8 @@ mod tests {
         let keep = jobs.root().join("gallery/photo.heic");
         let retire = jobs.root().join("gallery/alternate.heic");
         let root = "12345678-1234-1234-1234-123456789012";
-        let winner = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(b"keep-one"));
-        let loser = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(b"lose-one"));
+        let winner = crate::media::hex(<sha2::Sha256 as sha2::Digest>::digest(b"keep-one"));
+        let loser = crate::media::hex(<sha2::Sha256 as sha2::Digest>::digest(b"lose-one"));
         let id = photo(&store, &keep, &winner, Some(root))?;
         assert_eq!(photo(&store, &retire, &loser, Some(root))?, id);
         fs::write(&keep, b"keep-one")?;

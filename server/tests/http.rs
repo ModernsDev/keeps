@@ -1380,7 +1380,7 @@ async fn imports_flatten_grouped_files_verify_and_publish_only_on_finish() {
     let root = state.jobs.root().to_path_buf();
     let existing = root.join("IMG.CR3");
     std::fs::write(&existing, b"existing").unwrap();
-    let digest = format!("{:x}", Sha256::digest(b"existing"));
+    let digest = keeps_server::media::hex(Sha256::digest(b"existing"));
     state.store.ingest_original(
         "photos",
         existing.to_str().unwrap(),
@@ -1408,7 +1408,7 @@ async fn imports_flatten_grouped_files_verify_and_publish_only_on_finish() {
     };
     let files: Vec<_> = paths.iter().map(|p| {
         let data = bytes(p);
-        json!({"id":uuid::Uuid::new_v4().to_string().to_uppercase(),"relativePath":p,"size":data.len(),"sha256":format!("{:x}",Sha256::digest(data))})
+        json!({"id":uuid::Uuid::new_v4().to_string().to_uppercase(),"relativePath":p,"size":data.len(),"sha256":keeps_server::media::hex(Sha256::digest(data))})
     }).collect();
     let manifest = json!({"id":batch,"targetPath":root,"files":files});
     let (status, prepared) = call(
@@ -1552,7 +1552,7 @@ async fn imports_reject_escape_symlinks_untracked_targets_and_preserve_late_coll
     let batch = uuid::Uuid::new_v4().to_string();
     let file = uuid::Uuid::new_v4().to_string();
     let data = b"new raw";
-    let manifest = json!({"id":batch,"targetPath":root,"files":[{"id":file,"relativePath":"sub/IMG.RAW","size":data.len(),"sha256":format!("{:x}",Sha256::digest(data))}]});
+    let manifest = json!({"id":batch,"targetPath":root,"files":[{"id":file,"relativePath":"sub/IMG.RAW","size":data.len(),"sha256":keeps_server::media::hex(Sha256::digest(data))}]});
     assert_eq!(
         call(
             app.clone(),
@@ -1879,7 +1879,7 @@ async fn imports_without_client_digest_validate_size_and_resume_staged_upload() 
     assert!(resumed["files"][0].get("sha256").is_none());
     assert_eq!(
         resumed["files"][0]["receivedSha256"],
-        format!("{:x}", Sha256::digest(data))
+        keeps_server::media::hex(Sha256::digest(data))
     );
     let completed = call(
         app.clone(),
@@ -1904,7 +1904,7 @@ async fn imports_cross_directory_skip_reports_existing_path_and_needs_no_index_j
     std::fs::create_dir(root.join("target")).unwrap();
     let original = root.join("existing/photo.jpg");
     std::fs::write(&original, b"original").unwrap();
-    let hash = format!("{:x}", Sha256::digest(b"original"));
+    let hash = keeps_server::media::hex(Sha256::digest(b"original"));
     state.store.ingest_original("photos", original.to_str().unwrap(),
         &json!({"contentHash":hash,"sizeBytes":8,"role":"jpeg_original"}),
         &json!({"originalFilename":"photo.jpg","contentFingerprint":hash,"metadataFingerprint":"meta","rating":0,"flagState":"unflagged","tags":[],"createdAt":"2024-01-01T00:00:00Z","updatedAt":"2024-01-01T00:00:00Z"})
@@ -2195,7 +2195,7 @@ async fn imports_deduplicate_skips_existing_group_and_rechecks_before_finish() {
         let root = state.jobs.root().to_path_buf();
         let original = root.join("existing.CR3");
         std::fs::write(&original, b"original").unwrap();
-        let hash = format!("{:x}", Sha256::digest(b"original"));
+        let hash = keeps_server::media::hex(Sha256::digest(b"original"));
         state.store.ingest_original("photos", original.to_str().unwrap(),
             &json!({"contentHash":hash,"sizeBytes":8,"role":"raw_original"}),
             &json!({"originalFilename":"existing.CR3","contentFingerprint":hash,"metadataFingerprint":"test","rating":0,"flagState":"unflagged","tags":[],"createdAt":"2024-01-01T00:00:00Z","updatedAt":"2024-01-01T00:00:00Z"})
@@ -3421,7 +3421,7 @@ mod api_auth {
             encode(
                 &Header::new(Algorithm::HS256),
                 &claims,
-                &EncodingKey::from_secret(key),
+                &EncodingKey::from_secret(key).unwrap(),
             )
             .unwrap()
         };

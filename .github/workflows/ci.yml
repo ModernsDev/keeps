@@ -28,7 +28,7 @@ jobs:
       macos: ${{ steps.scope.outputs.macos }}
       ios: ${{ steps.scope.outputs.ios }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       - id: scope
@@ -41,8 +41,8 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - name: Scan repository for secrets
@@ -68,8 +68,8 @@ jobs:
       run:
         working-directory: cloud
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
       - run: npm ci
@@ -80,16 +80,16 @@ jobs:
     needs: scope
     if: needs.scope.outputs.server == 'true'
     runs-on: ubuntu-24.04
-    container: rust:1.94-trixie
+    container: rust:1.100-trixie
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install Rust toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - name: Rust cache identity
         id: rust
         run: echo "version=$(rustc +stable --version)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             /usr/local/cargo/registry
@@ -132,8 +132,8 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             shared/.build
@@ -151,7 +151,7 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Identify SwiftPM build products
         id: swiftpm
         run: |
@@ -165,7 +165,7 @@ jobs:
           color="$(swift build --package-path macos/ColorTools --arch arm64 --show-bin-path)"
           printf 'identity=%s\nmacos=%s\ncolor=%s\n' "$identity" "$macos" "$color" >> "$GITHUB_OUTPUT"
           printf 'macos_inputs=%s\ncolor_inputs=%s\n' "$macos_inputs" "$color_inputs" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: macos-products
         with:
           path: |
@@ -173,7 +173,7 @@ jobs:
             ${{ steps.swiftpm.outputs.macos }}/PhotoAssetManagerTests.xctest
             ${{ steps.swiftpm.outputs.macos }}/KeepsAPI_KeepsAPI.bundle
           key: swiftpm-macos-products-${{ runner.arch }}-${{ steps.swiftpm.outputs.identity }}-${{ steps.swiftpm.outputs.macos_inputs }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: color-products
         with:
           path: |
@@ -195,8 +195,8 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .build/xcode-macos-ci
           key: xcode-macos-${{ runner.os }}-${{ runner.arch }}-xcode27.2-${{ hashFiles('macos/**/*.swift', 'macos/**/Package.resolved', 'shared/**/*.swift', 'shared/Package.resolved', 'macos/**/*.pbxproj', 'macos/Version.xcconfig') }}
@@ -214,8 +214,8 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ios/.build
           key: swift-ios-${{ runner.os }}-${{ runner.arch }}-xcode27.2-${{ hashFiles('ios/**/*.swift', 'ios/**/Package.resolved', 'shared/**/*.swift', 'shared/Package.resolved') }}
@@ -232,7 +232,7 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Identify iOS compilation cache inputs
         id: compilation-cache
         run: |
@@ -241,7 +241,7 @@ jobs:
           toolchain="$(printf '%s\n' "$xcode" "$sdk" | shasum -a 256 | cut -d ' ' -f 1)"
           inputs="$(git ls-files --stage -z -- ios shared ':(exclude)ios/Tests' ':(exclude)shared/Tests' | shasum -a 256 | cut -d ' ' -f 1)"
           printf 'toolchain=%s\ninputs=%s\n' "$toolchain" "$inputs" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .build/xcode-ios-cas
           key: xcode-ios-cas-${{ runner.os }}-${{ runner.arch }}-${{ steps.compilation-cache.outputs.toolchain }}-${{ steps.compilation-cache.outputs.inputs }}
@@ -261,8 +261,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - run: python -m pip install -e './control_plane[test]'
@@ -276,7 +276,7 @@ jobs:
       - name: Rust cache identity
         id: rust
         run: echo "version=$(rustc +stable --version)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry

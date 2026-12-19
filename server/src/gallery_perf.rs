@@ -255,7 +255,11 @@ async fn gallery_counts_and_paging() -> Result<()> {
     let home = work.path().join("run");
     fs::create_dir_all(home.join("keeps/db"))?;
     let original = Connection::open_with_flags(fixture.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    original.backup("main", home.join(DB), None)?;
+    original.backup(
+        "main",
+        home.join(DB),
+        None::<fn(rusqlite::backup::Progress)>,
+    )?;
     drop(original);
     let size = |db: &Connection| {
         db.query_row(

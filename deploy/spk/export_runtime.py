@@ -16,6 +16,7 @@ roots=['/etc/ImageMagick-7','/usr/share/perl5','/usr/share/perl/5.40.1','/usr/li
 roots+=glob.glob('/usr/lib/x86_64-linux-gnu/ImageMagick-*')+glob.glob('/usr/lib/x86_64-linux-gnu/libheif')
 for root in roots:
  for directory,_,names in os.walk(root):
+  if directory.endswith('/CORE'):continue
   for name in names:
    path=os.path.join(directory,name)
    if os.path.isfile(path): files.add(path)

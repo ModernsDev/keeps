@@ -27,7 +27,7 @@ fn verified_inventory_migrates_paired_databases_and_can_be_retried_or_rolled_bac
     let xmp = originals.join("photo.xmp");
     let original_bytes = b"sample original";
     fs::write(&media, original_bytes)?;
-    let digest = format!("{:x}", Sha256::digest(original_bytes));
+    let digest = keeps_server::media::hex(Sha256::digest(original_bytes));
     let identity = "a98d1952-980d-4867-a85d-1c9a8b3a6103";
     let xmp_bytes = format!(
         r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/"><rdf:Description xmp:Identifier="https://keeps.photos/photo/{identity}"/></rdf:RDF>"#
@@ -75,7 +75,7 @@ fn verified_inventory_migrates_paired_databases_and_can_be_retried_or_rolled_bac
             [identity],
         )?;
         db.execute("INSERT INTO catalog_physical_files(library_id,path,asset_id,content_hash,role) VALUES('photos',?,?,?,'sidecar')",
-            params![xmp.to_str().unwrap(),asset,format!("{:x}",Sha256::digest(xmp_bytes.as_bytes()))])?;
+            params![xmp.to_str().unwrap(),asset,keeps_server::media::hex(Sha256::digest(xmp_bytes.as_bytes()))])?;
     }
     drop(Store::open(&source, false)?);
     {

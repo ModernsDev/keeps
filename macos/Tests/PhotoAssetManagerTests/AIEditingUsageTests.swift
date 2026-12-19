@@ -14,7 +14,7 @@ import Testing
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AIEditingUsageStore(root: root)
-        let id = try store.begin(model: "gpt-6-luna", account: "test@example.com", job: root)
+        let id = try store.begin(model: "gpt-6.3-astra", account: "test@example.com", job: root)
         try store.consume(event, attemptID: id, eventIndex: 12)
         try store.consume(event, attemptID: id, eventIndex: 12)
         try store.consume(event, attemptID: id, eventIndex: 24)
@@ -24,11 +24,11 @@ import Testing
         #expect(restored.attempts[0].usage?.ordinaryInput == 600)
         #expect(restored.attempts[0].usage?.output == 400)
         #expect(restored.attempts[0].success == false)
-        #expect(abs((restored.attempts[0].estimatedUSD ?? 0) - 0.000297) < 0.000000001)
+        #expect(abs((restored.attempts[0].estimatedUSD ?? 0) - 0.02328) < 0.000000001)
         #expect(restored.days[0].tokens == 2400)
     }
 
-    @Test func missingUsageIsUnknownAndUnpricedModelDoesNotUseLunaPrice() throws {
+    @Test func missingUsageIsUnknownAndUnpricedModelHasNoEstimate() throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AIEditingUsageStore(root: root)
@@ -48,7 +48,7 @@ import Testing
         let original = Data("invalid".utf8)
         try original.write(to: file)
         let store = AIEditingUsageStore(root: root)
-        #expect(throws: (any Error).self) { try store.begin(model: "gpt-6-luna", account: nil, job: root) }
+        #expect(throws: (any Error).self) { try store.begin(model: "gpt-6.3-astra", account: nil, job: root) }
         #expect(try Data(contentsOf: file) == original)
     }
 
@@ -56,7 +56,7 @@ import Testing
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AIEditingUsageStore(root: root)
-        let id = try store.begin(model: "gpt-6-luna", account: nil, job: root)
+        let id = try store.begin(model: "gpt-6.3-astra", account: nil, job: root)
         try store.consume("CLI diagnostic text", attemptID: id, eventIndex: 0)
         try store.consume(event, attemptID: id, eventIndex: 1)
         let log = "CLI diagnostic text\n" + event + "\n" + event + "\n"
