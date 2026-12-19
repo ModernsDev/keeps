@@ -73,7 +73,7 @@ struct PhotoAssetManagerApp: App {
                 ServerSettingsView()
                     .disabled(library.isOperationBlocking)
                     .tabItem { Label("服务器", systemImage: "server.rack") }
-                Group {
+                VStack {
                     if library.isStartupReady, let client = library.client {
                         NASSourceSettingsView(client: client).id(ObjectIdentifier(client))
                     } else {
@@ -83,7 +83,7 @@ struct PhotoAssetManagerApp: App {
                 }
                 .disabled(library.isOperationBlocking)
                 .tabItem { Label("来源", systemImage: "folder") }
-                Group {
+                VStack {
                     if library.isStartupReady, let client = library.client {
                         TrashSettingsView(client: client).id(ObjectIdentifier(client))
                     } else {
