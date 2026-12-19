@@ -2,6 +2,8 @@ import Foundation
 import KeepsAPI
 
 enum JustifiedAssetGridLayout {
+    static let spacing: CGFloat = 3
+
     struct Row {
         let indices: Range<Int>
         let height: CGFloat
@@ -32,7 +34,7 @@ enum JustifiedAssetGridLayout {
         var ratioSum: CGFloat = 0
         for (index, ratio) in aspectRatios.enumerated() {
             ratioSum += ratio
-            let gaps = CGFloat(index - start)
+            let gaps = CGFloat(index - start) * spacing
             if ratioSum * targetHeight + gaps >= width {
                 rows.append(Row(indices: start..<(index + 1), height: max(1, width - gaps) / ratioSum))
                 start = index + 1
@@ -41,7 +43,7 @@ enum JustifiedAssetGridLayout {
         }
         // 不把末行少量照片放大到超过用户选择的缩略图尺寸。
         if start < aspectRatios.count {
-            let gaps = CGFloat(aspectRatios.count - start - 1)
+            let gaps = CGFloat(aspectRatios.count - start - 1) * spacing
             rows.append(Row(indices: start..<aspectRatios.count, height: min(targetHeight, max(1, width - gaps) / ratioSum)))
         }
         return rows
