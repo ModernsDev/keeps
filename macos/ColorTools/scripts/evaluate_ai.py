@@ -8,12 +8,44 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import threading
 import time
+
+
+def run_turn(process, output, thread, prompt, schema):
+    def send(message):
+        process.stdin.write(json.dumps(message) + "\n")
+        process.stdin.flush()
+
+    reply = None
+    send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "keeps_evaluation", "version": "1"}}})
+    for line in process.stdout:
+        output.write(line)
+        message = json.loads(line)
+        method = message.get("method")
+        if method and "id" in message:
+            send({"id": message["id"], "error": {"code": -32601, "message": "Unsupported: " + method}})
+        elif "error" in message:
+            raise RuntimeError(f"codex-app-server rejected a request: {message['error']}")
+        elif message.get("id") == 1:
+            send({"method": "initialized"})
+            send({"id": 2, "method": "thread/start", "params": thread})
+        elif message.get("id") == 2:
+            send({"id": 3, "method": "turn/start", "params": {
+                "threadId": message["result"]["thread"]["id"], "outputSchema": schema, "input": [{"type": "text", "text": prompt}]}})
+        elif method == "item/completed" and message["params"]["item"]["type"] == "agentMessage":
+            reply = message["params"]["item"]["text"]
+        elif method == "turn/completed":
+            turn = message["params"]["turn"]
+            if turn["status"] != "completed" or reply is None:
+                raise RuntimeError(f"Turn did not complete: {turn['status']} {turn.get('error')}")
+            return reply
+    raise RuntimeError("codex-app-server exited or timed out before the turn completed; see stderr.log")
 
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("codex", "helper", "darktable", "source", "job"):
+    for name in ("app-server", "helper", "darktable", "source", "job"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--codex-home", type=Path, required=True)
     parser.add_argument("--account-email", required=True)
@@ -44,48 +76,42 @@ def main():
         "status": {"type": "string", "enum": ["ready"]},
         "candidateID": {"type": "string", "minLength": 1}, "reason": {"type": "string", "minLength": 1}},
         "required": ["status", "candidateID", "reason"], "additionalProperties": False}
-    (root / "result.schema.json").write_text(json.dumps(schema))
     skill = Path(__file__).resolve().parents[1] / "Skills/keeps-color/SKILL.md"
     prompt = skill.read_text() + "\nComplete this photo independently using only Keeps tools. Return the specified ready result; the human decides whether to adopt it."
-    command = [str(args.codex.resolve()), "exec", "--ignore-user-config", "--ignore-rules",
-               "--skip-git-repo-check", "--json", "-m", args.model, "-s", "read-only", "-C", str(root),
-               "--output-schema", str(root / "result.schema.json"), "-o", str(root / "result.json")]
-    for feature in ("shell_tool", "unified_exec", "apps", "hooks", "plugins", "remote_plugin", "skill_search"):
-        command += ["--disable", feature]
-    command += ["--enable", "skip_host_skill_discovery"]
-    settings = {
-        "cli_auth_credentials_store": "file", "forced_login_method": "chatgpt",
-        "model_reasoning_effort": "low", "web_search": "disabled", "project_doc_max_bytes": 0,
-        "mcp_servers.keeps_color.required": True,
-        "mcp_servers.keeps_color.default_tools_approval_mode": "auto",
-        "mcp_servers.keeps_color.command": str(args.helper.resolve()),
-        "mcp_servers.keeps_color.args": ["--darktable", str(args.darktable.resolve()), "--source", str(args.source.resolve()), "--job", str(root / "render")],
-        "mcp_servers.keeps_color.startup_timeout_sec": 180,
-        "mcp_servers.keeps_color.tool_timeout_sec": 240,
-    }
-    for key, value in settings.items():
-        command += ["-c", key + "=" + json.dumps(value)]
+    features = dict.fromkeys(("shell_tool", "unified_exec", "apps", "hooks", "plugins", "remote_plugin", "skill_search"), False)
+    features["skip_host_skill_discovery"] = True
+    thread = {"model": args.model, "cwd": str(root), "ephemeral": True, "sandbox": "read-only", "approvalPolicy": "never",
+              "config": {"model_reasoning_effort": "low", "web_search": "disabled", "project_doc_max_bytes": 0, "features": features,
+                         "mcp_servers": {"keeps_color": {
+                             "required": True, "default_tools_approval_mode": "auto", "command": str(args.helper.resolve()),
+                             "args": ["--darktable", str(args.darktable.resolve()), "--source", str(args.source.resolve()), "--job", str(root / "render")],
+                             "startup_timeout_sec": 180, "tool_timeout_sec": 240}}}}
+    command = [str(args.app_server.resolve())]
+    for setting in ('cli_auth_credentials_store="file"', 'forced_login_method="chatgpt"'):
+        command += ["-c", setting]
     started = time.monotonic()
-    version = subprocess.check_output([str(args.codex.resolve()), "--version"], text=True, env=environment).strip()
+    version = subprocess.check_output([str(args.app_server.resolve()), "--version"], text=True, env=environment).strip()
     metadata = {"model": args.model, "codexVersion": version,
                 "skillSHA256": hashlib.sha256(skill.read_bytes()).hexdigest(), "engineVersion": "5.6.2"}
     with (root / "events.jsonl").open("w") as output, (root / "stderr.log").open("w") as errors:
-        process = subprocess.Popen(command + ["-"], stdin=subprocess.PIPE, stdout=output,
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=errors, text=True, start_new_session=True, env=environment)
+        timer = threading.Timer(args.timeout, os.killpg, (process.pid, signal.SIGKILL))
+        timer.start()
         try:
-            process.communicate(prompt, timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+            reply = run_turn(process, output, thread, prompt, schema)
+            process.stdin.close()
+            process.wait()
+        finally:
+            timer.cancel()
+            if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
-            raise
+    (root / "result.json").write_text(reply)
     metadata.update(elapsedSeconds=time.monotonic()-started, exitCode=process.returncode)
     (root / "run.json").write_text(json.dumps(metadata, indent=2))
     if process.returncode:
-        raise RuntimeError(f"Codex exited {process.returncode}; see {root / 'stderr.log'}")
+        raise RuntimeError(f"codex-app-server exited {process.returncode}; see {root / 'stderr.log'}")
     result = json.loads((root / "result.json").read_text())
     candidates = json.loads((root / "render/candidates.json").read_text())["candidates"]
     if result["candidateID"] not in {candidate["id"] for candidate in candidates}:

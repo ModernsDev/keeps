@@ -8,16 +8,18 @@ import Testing
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return root
     }
-    private let event = "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1000,\"cached_input_tokens\":600,\"cache_write_input_tokens\":100,\"output_tokens\":200,\"reasoning_output_tokens\":50}}"
+    private func event(_ requests: Int) -> String {
+        "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"total\":{\"inputTokens\":\(1000 * requests),\"cachedInputTokens\":\(600 * requests),\"cacheWriteInputTokens\":\(100 * requests),\"outputTokens\":\(200 * requests),\"reasoningOutputTokens\":0}}}}"
+    }
 
     @Test func recordsFailedAttemptsAndReplaysWithoutDoubleCounting() throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AIEditingUsageStore(root: root)
         let id = try store.begin(model: "gpt-6.3-astra", account: "test@example.com", job: root)
-        try store.consume(event, attemptID: id, eventIndex: 12)
-        try store.consume(event, attemptID: id, eventIndex: 12)
-        try store.consume(event, attemptID: id, eventIndex: 24)
+        try store.consume(event(1), attemptID: id)
+        try store.consume(event(2), attemptID: id)
+        try store.consume(event(2), attemptID: id)
         try store.finish(attemptID: id, success: false)
         let restored = AIEditingUsageStore(root: root)
         #expect(restored.attempts[0].usage?.input == 2000)
@@ -36,7 +38,7 @@ import Testing
         try store.finish(attemptID: first, success: false)
         #expect(store.days[0].unknown == 1)
         let second = try store.begin(model: "unknown-model", account: nil, job: root)
-        try store.consume(event, attemptID: second, eventIndex: 0)
+        try store.consume(event(1), attemptID: second)
         #expect(store.days[0].unpriced == 1)
         #expect(store.days[0].estimatedUSD == 0)
     }
@@ -57,9 +59,9 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AIEditingUsageStore(root: root)
         let id = try store.begin(model: "gpt-6.3-astra", account: nil, job: root)
-        try store.consume("CLI diagnostic text", attemptID: id, eventIndex: 0)
-        try store.consume(event, attemptID: id, eventIndex: 1)
-        let log = "CLI diagnostic text\n" + event + "\n" + event + "\n"
+        try store.consume("CLI diagnostic text", attemptID: id)
+        try store.consume(event(1), attemptID: id)
+        let log = "CLI diagnostic text\n" + event(1) + "\n" + event(2) + "\n"
         try Data(log.utf8).write(to: root.appendingPathComponent("events-\(id.uuidString).jsonl"))
         let restored = AIEditingUsageStore(root: root)
         #expect(restored.attempts[0].usage?.total == 2400)

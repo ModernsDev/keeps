@@ -104,24 +104,26 @@ struct AIEditingPrice: Codable, Equatable, Sendable {
         return attempt.id
     }
 
-    func consume(_ line: String, attemptID: UUID, eventIndex: Int) throws {
+    func consume(_ line: String, attemptID: UUID) throws {
         guard let data = line.data(using: .utf8),
               let event = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              event["type"] as? String == "turn.completed",
-              let raw = event["usage"] as? [String: Any],
-              let input = raw["input_tokens"] as? Int,
-              let output = raw["output_tokens"] as? Int,
+              event["method"] as? String == "thread/tokenUsage/updated",
+              let parameters = event["params"] as? [String: Any],
+              let threadUsage = parameters["tokenUsage"] as? [String: Any],
+              let raw = threadUsage["total"] as? [String: Any],
+              let input = raw["inputTokens"] as? Int,
+              let output = raw["outputTokens"] as? Int,
               let index = attempts.firstIndex(where: { $0.id == attemptID }) else { return }
-        let cached = raw["cached_input_tokens"] as? Int ?? 0
-        let writes = raw["cache_write_input_tokens"] as? Int ?? 0
+        let cached = raw["cachedInputTokens"] as? Int ?? 0
+        let writes = raw["cacheWriteInputTokens"] as? Int ?? 0
         guard input >= 0, output >= 0, cached >= 0, writes >= 0, cached + writes <= input else {
             throw AIEditingFailure("AI 返回的用量数据无效，诊断日志已保留。")
         }
-        // Stable JSONL line numbers make recovery replay idempotent.
+        // Each attempt owns one thread and totals are cumulative, so replacing a single entry makes replay idempotent.
         let usage = AIEditingTokenUsage(input: input, cachedInput: cached, cacheWriteInput: writes, output: output)
-        guard attempts[index].events[eventIndex] != usage else { return }
+        guard attempts[index].events[0] != usage else { return }
         var updated = attempts
-        updated[index].events[eventIndex] = usage
+        updated[index].events[0] = usage
         try persist(updated)
     }
 
@@ -138,8 +140,8 @@ struct AIEditingPrice: Codable, Equatable, Sendable {
             let events = URL(fileURLWithPath: attempt.job).appendingPathComponent("events-\(attempt.id.uuidString).jsonl")
             if FileManager.default.fileExists(atPath: events.path) {
                 let lines = try String(contentsOf: events, encoding: .utf8).components(separatedBy: "\n")
-                for (index, line) in lines.enumerated() where !line.isEmpty {
-                    try consume(line, attemptID: attempt.id, eventIndex: index)
+                for line in lines where !line.isEmpty {
+                    try consume(line, attemptID: attempt.id)
                 }
             }
             try finish(attemptID: attempt.id, success: false)
