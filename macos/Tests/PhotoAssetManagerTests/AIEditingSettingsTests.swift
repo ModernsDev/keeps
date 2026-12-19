@@ -37,7 +37,7 @@ import CryptoKit
     @Test func realToolEventsDescribeInternalSteps() {
         var steps = AIEditingSteps()
         #expect(steps.consume("not json") == nil)
-        func event(_ tool: String) -> String { "{\"type\":\"item.started\",\"item\":{\"type\":\"mcp_tool_call\",\"server\":\"keeps_color\",\"tool\":\"" + tool + "\"}}" }
+        func event(_ tool: String) -> String { "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"mcpToolCall\",\"server\":\"keeps_color\",\"tool\":\"" + tool + "\"}}}" }
         #expect(steps.consume(event("inspect_photo"))?.title.contains("初始预览") == true)
         #expect(steps.consume(event("set_adjustments"))?.title.contains("第 1 轮") == true)
         #expect(steps.consume(event("set_adjustments"))?.title.contains("第 2 轮") == true)
@@ -71,18 +71,16 @@ import CryptoKit
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let event = #"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10}}"#
+        let event = #"{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":20,"outputTokens":10}}}}"#
         let script = "trap 'printf \"%s\\n\" \"" + event.replacingOccurrences(of: "\"", with: "\\\"") + "\"; exit 0' TERM; printf 'ready\\n'; while :; do :; done"
         let process = AIEditingProcess()
         let usage = AIEditingUsageStore(root: root)
         let attempt = try usage.begin(model: "gpt-6.3-astra", account: nil, job: root)
-        var eventIndex = 0
         var receivedReady = false
         await #expect(throws: (any Error).self) {
             _ = try await process.run(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script],
                 home: root, directory: root, timeout: cancel ? 5 : 0.3, onEvent: { line in
-                    defer { eventIndex += 1 }
-                    do { try usage.consume(line, attemptID: attempt, eventIndex: eventIndex) }
+                    do { try usage.consume(line, attemptID: attempt) }
                     catch { Issue.record("Could not record final usage: \(error)") }
                     if line == "ready" {
                         receivedReady = true
@@ -138,24 +136,6 @@ import CryptoKit
         #expect(message.contains("未覆盖"))
         #expect(!message.contains("internal raw response"))
         #expect(AIEditingFailure.userMessage(URLError(.notConnectedToInternet)).contains("NAS"))
-    }
-
-    @Test func configurationPathsAreValidForCodex() throws {
-        let arguments = ["--source", "/tmp/test folder/照片.ARW", "--job", "/tmp/job"]
-        let encoded = try AIEditingSettingsStore.json(arguments)
-        #expect(!encoded.contains("\\/"))
-        #expect(try JSONDecoder().decode([String].self, from: Data(encoded.utf8)) == arguments)
-        if let binary = ProcessInfo.processInfo.environment["KEEPS_TEST_CODEX"] {
-            let process = Process(); process.executableURL = URL(fileURLWithPath: binary)
-            let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: home) }
-            process.environment = AIEditingProcess.environment(home: home, ambient: ProcessInfo.processInfo.environment)
-            process.arguments = ["features", "list", "-c", "mcp_servers.keeps_color.command=\"/tmp/helper\"", "-c", "mcp_servers.keeps_color.args=" + encoded]
-            process.standardOutput = FileHandle.nullDevice
-            try process.run(); process.waitUntilExit()
-            #expect(process.terminationStatus == 0)
-        }
     }
 
     @Test func bundledSampleIsLocalAndMissingResourceFails() throws {
@@ -338,7 +318,7 @@ import CryptoKit
         defer { try? FileManager.default.removeItem(at: root) }
         let runtime = root.appendingPathComponent("runtime")
         let started = root.appendingPathComponent("started")
-        for file in ["codex", "codex-code-mode-host", "keeps-color-mcp", "darktable.app/Contents/MacOS/darktable-cli"] {
+        for file in ["codex-app-server", "codex-code-mode-host", "keeps-color-mcp", "darktable.app/Contents/MacOS/darktable-cli"] {
             let url = runtime.appendingPathComponent(file)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data("#!/bin/sh\necho started > '\(started.path)'\n".utf8).write(to: url)

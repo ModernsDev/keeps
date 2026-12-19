@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Combine
 import CryptoKit
 
@@ -31,7 +31,7 @@ import CryptoKit
     private let defaults: UserDefaults
     private let runner = AIEditingProcess()
     private var home: URL { root.appendingPathComponent("codex", isDirectory: true) }
-    private var executable: URL { codeRuntime.appendingPathComponent("codex") }
+    private var executable: URL { codeRuntime.appendingPathComponent("codex-app-server") }
     private let model = "gpt-6.3-astra"
 
     init(root: URL? = nil, runtime: URL? = nil, defaults: UserDefaults = .standard) {
@@ -67,13 +67,14 @@ import CryptoKit
             self.connectionVerified = false
             self.loginURL = nil
             defer { self.loginURL = nil }
-            let result = try await self.runner.run(executable: self.executable,
-                arguments: ["login", "-c", "cli_auth_credentials_store=\"file\"", "-c", "forced_login_method=\"chatgpt\""],
-                home: self.home, directory: self.root, timeout: 300) { text in
-                    if let url = Self.authorizationURL(in: text) { self.loginURL = url }
-                }
+            let session = AIEditingSession(.login { url in
+                self.loginURL = url
+                NSWorkspace.shared.open(url)
+            })
+            let result = try await self.runner.run(session: session, executable: self.executable,
+                home: self.home, directory: self.root, timeout: 300)
             // Login output contains OAuth state and is never written to disk.
-            guard result.exitCode == 0 else { throw AIEditingFailure("登录未完成（退出码 \(result.exitCode)），请重试浏览器授权。") }
+            guard result.exitCode == 0 else { throw AIEditingFailure("登录未完成，请重试浏览器授权。") }
             try self.readAccount()
             try self.requireAccount()
             self.status = "已登录 \(self.accountEmail!)；请运行连接测试"
@@ -87,8 +88,7 @@ import CryptoKit
             guard FileManager.default.isExecutableFile(atPath: self.executable.path) else {
                 throw AIEditingFailure("缺少内置 Codex，无法执行退出登录。")
             }
-            let result = try await self.runner.run(executable: self.executable,
-                arguments: ["logout", "-c", "cli_auth_credentials_store=\"file\""],
+            let result = try await self.runner.run(session: AIEditingSession(.logout), executable: self.executable,
                 home: self.home, directory: self.root, timeout: 15)
             guard result.exitCode == 0 else { throw AIEditingFailure("退出登录失败（退出码 \(result.exitCode)）。") }
             self.accountEmail = nil
@@ -102,8 +102,7 @@ import CryptoKit
             try self.prepareDirectories(); try self.checkRuntime(); try self.readAccount(); try self.requireAccount()
             let job = try self.newJob("connection")
             let result = try await self.runTracked(runner: self.runner, job: job,
-                arguments: self.execArguments(job: job) + ["-"],
-                input: "Reply with exactly KEEPS_CONNECTION_OK. Do not use any tools.", timeout: 90)
+                turn: AIEditingTurn(model: self.model, directory: job, prompt: "Reply with exactly KEEPS_CONNECTION_OK. Do not use any tools."), timeout: 90)
             try self.writeLog(result, job: job)
             guard result.exitCode == 0 else { throw AIEditingFailure.process(result, job: job) }
             let reply = try String(contentsOf: job.appendingPathComponent("result.json"), encoding: .utf8)
@@ -159,15 +158,11 @@ import CryptoKit
         let schema: [String: Any] = ["type": "object", "properties": [
             "groups": ["type": "array", "minItems": 1, "items": groupSchema]],
             "required": ["groups"], "additionalProperties": false]
-        let schemaURL = job.appendingPathComponent("result.schema.json")
-        try JSONSerialization.data(withJSONObject: schema).write(to: schemaURL, options: .atomic)
         let id = UUID(), cullingRunner = AIEditingProcess()
         gradingRunners[id] = cullingRunner
         activeGrades = gradingRunners.count
         isBusy = true
         defer { gradingRunners[id] = nil; activeGrades = gradingRunners.count; isBusy = activeGrades > 0 }
-        var arguments = execArguments(job: job) + ["--output-schema", schemaURL.path]
-        for image in images { arguments += ["--image", image.path] }
         let intent = try Self.json(instruction)
         let prompt = """
         You are Keeps' photo culling assistant. Inspect all \(images.count) attached images in attachment order.
@@ -181,7 +176,7 @@ import CryptoKit
         Recommendations are suggestions awaiting human review; do not claim to have changed flags or deleted files.
         """
         let result = try await runTracked(runner: cullingRunner, job: job,
-            arguments: arguments + ["-"], input: prompt, timeout: 600)
+            turn: AIEditingTurn(model: model, directory: job, prompt: prompt, images: images, schema: schema), timeout: 600)
         try writeLog(result, job: job)
         guard result.exitCode == 0 else { throw AIEditingFailure.process(result, job: job) }
         try readAccount(); try requireAccount()
@@ -197,8 +192,6 @@ import CryptoKit
         let schema: [String: Any] = ["type": "object", "properties": [
             "tags": ["type": "array", "maxItems": 12, "items": ["type": "string", "minLength": 1, "maxLength": 64]]],
             "required": ["tags"], "additionalProperties": false]
-        let schemaURL = job.appendingPathComponent("result.schema.json")
-        try JSONSerialization.data(withJSONObject: schema).write(to: schemaURL, options: .atomic)
         let id = UUID(), tagRunner = AIEditingProcess()
         gradingRunners[id] = tagRunner
         activeGrades = gradingRunners.count
@@ -209,8 +202,7 @@ import CryptoKit
         \(try Self.json(vocabulary))
         """
         let result = try await runTracked(runner: tagRunner, job: job,
-            arguments: execArguments(job: job) + ["--output-schema", schemaURL.path, "--image", preview.path, "-"],
-            input: prompt, timeout: 180)
+            turn: AIEditingTurn(model: model, directory: job, prompt: prompt, images: [preview], schema: schema), timeout: 180)
         try writeLog(result, job: job)
         guard result.exitCode == 0 else { throw AIEditingFailure.process(result, job: job) }
         try readAccount(); try requireAccount()
@@ -260,9 +252,6 @@ import CryptoKit
             "candidateID": ["type": "string", "minLength": 1], "reason": ["type": "string", "minLength": 1],
             "preferenceSuggestions": ["type": "array", "items": ["type": "string"], "maxItems": 3]],
             "required": ["status", "candidateID", "reason", "preferenceSuggestions"], "additionalProperties": false]
-        let schemaURL = job.appendingPathComponent("result.schema.json")
-        try JSONSerialization.data(withJSONObject: schema).write(to: schemaURL, options: .atomic)
-        var arguments = self.execArguments(job: job) + ["--output-schema", schemaURL.path]
         var helperArguments = ["--darktable", self.codeRuntime.appendingPathComponent("darktable.app/Contents/MacOS/darktable-cli").path, "--source", source.path, "--job", job.appendingPathComponent("render").path]
         if let recipe = context?.baseRecipeJSON {
             let recipeURL = job.appendingPathComponent("base-recipe.json")
@@ -281,17 +270,12 @@ import CryptoKit
         try writeLog(preparation, job: job, prefix: "prepare-" + UUID().uuidString + "-")
         guard preparation.exitCode == 0 else { throw AIEditingFailure.process(preparation, job: job) }
         progress?("初始预览已准备，开始 AI 调色", 0.15, 0.15)
-        let settings: [String: Any] = [
-            "mcp_servers.keeps_color.required": true,
-            "mcp_servers.keeps_color.default_tools_approval_mode": "auto",
-            "mcp_servers.keeps_color.command": self.codeRuntime.appendingPathComponent("keeps-color-mcp").path,
-            "mcp_servers.keeps_color.args": helperArguments,
-            "mcp_servers.keeps_color.env.KEEPS_RENDER_LIMIT": String(limits.renders),
-            "mcp_servers.keeps_color.env.KEEPS_RENDER_PRIORITY": String(priority),
-            "mcp_servers.keeps_color.env.KEEPS_RENDER_SLOTS": root.appendingPathComponent("render-slots").path,
-            "mcp_servers.keeps_color.startup_timeout_sec": 7200,
-            "mcp_servers.keeps_color.tool_timeout_sec": 7200]
-        for key in settings.keys.sorted() { arguments += ["-c", key + "=" + (try Self.json(settings[key]!))] }
+        let colorServer: [String: Any] = [
+            "required": true, "default_tools_approval_mode": "auto",
+            "command": self.codeRuntime.appendingPathComponent("keeps-color-mcp").path, "args": helperArguments,
+            "env": ["KEEPS_RENDER_LIMIT": String(limits.renders), "KEEPS_RENDER_PRIORITY": String(priority),
+                    "KEEPS_RENDER_SLOTS": root.appendingPathComponent("render-slots").path],
+            "startup_timeout_sec": 7200, "tool_timeout_sec": 7200]
         let started = Date()
         var toolStarted: [String: Date] = [:]
         var toolSeconds = 0.0
@@ -328,14 +312,16 @@ import CryptoKit
         """
         let contextualPrompt = prompt + (try context.map { "\nUser grading context (specific instruction takes precedence over batch and long-term preferences):\n" + String(decoding: try JSONEncoder().encode($0), as: UTF8.self) + "\nThe initial candidate already applies the exact base recipe to the original source. Iterate from its candidate ID; do not approximate or reset existing adjustments." } ?? "")
         var steps = AIEditingSteps()
-        let result = try await self.runTracked(runner: runner, job: job, arguments: arguments + ["-"],
-            input: contextualPrompt, timeout: 14400, onEvent: { line in
+        let result = try await self.runTracked(runner: runner, job: job,
+            turn: AIEditingTurn(model: model, directory: job, prompt: contextualPrompt, schema: schema,
+                                mcpServers: ["keeps_color": colorServer]), timeout: 14400, onEvent: { line in
                 if let data = line.data(using: .utf8),
                    let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let item = event["item"] as? [String: Any], item["type"] as? String == "mcp_tool_call",
+                   let parameters = event["params"] as? [String: Any],
+                   let item = parameters["item"] as? [String: Any], item["type"] as? String == "mcpToolCall",
                    let id = item["id"] as? String {
-                    if event["type"] as? String == "item.started" { toolStarted[id] = Date() }
-                    if event["type"] as? String == "item.completed", let start = toolStarted.removeValue(forKey: id) {
+                    if event["method"] as? String == "item/started" { toolStarted[id] = Date() }
+                    if event["method"] as? String == "item/completed", let start = toolStarted.removeValue(forKey: id) {
                         toolSeconds += Date().timeIntervalSince(start)
                     }
                 }
@@ -363,26 +349,28 @@ import CryptoKit
                                        limit: limits.bounded.renders, priority: priority, operation: operation)
     }
 
-    private func runTracked(runner: AIEditingProcess, job: URL, arguments: [String], input: String,
+    private func runTracked(runner: AIEditingProcess, job: URL, turn: AIEditingTurn,
                             timeout: TimeInterval, onEvent: ((String) -> Void)? = nil) async throws -> AIEditingProcess.Result {
         let attempt = try usage.begin(model: model, account: accountEmail, job: job)
         let events = job.appendingPathComponent("events-\(attempt.uuidString).jsonl")
         try Data().write(to: events, options: .atomic)
         let handle = try FileHandle(forWritingTo: events)
         defer { try? handle.close() }
-        var lineIndex = 0
+        let session = AIEditingSession(.turn(turn))
         var recordingError: Error?
         do {
-            let result = try await runner.run(executable: executable, arguments: arguments, home: home,
-                directory: job, input: input, timeout: timeout, onEvent: { line in
-                    defer { lineIndex += 1 }
+            let result = try await runner.run(session: session, executable: executable, home: home,
+                directory: job, timeout: timeout, onEvent: { line in
                     do {
                         try handle.write(contentsOf: Data((Self.redacted(line) + "\n").utf8))
-                        try self.usage.consume(line, attemptID: attempt, eventIndex: lineIndex)
+                        try self.usage.consume(line, attemptID: attempt)
                     } catch { recordingError = error; runner.cancel() }
                     onEvent?(line)
                 })
             if let recordingError { throw recordingError }
+            if result.exitCode == 0, let reply = session.reply {
+                try Data(reply.utf8).write(to: job.appendingPathComponent("result.json"), options: .atomic)
+            }
             try usage.finish(attemptID: attempt, success: result.exitCode == 0)
             return result
         } catch {
@@ -418,7 +406,7 @@ import CryptoKit
     }
     private func checkRuntime() throws {
         runtimeReady = false
-        for relative in ["codex", "codex-code-mode-host", "keeps-color-mcp", "darktable.app/Contents/MacOS/darktable-cli"] {
+        for relative in ["codex-app-server", "codex-code-mode-host", "keeps-color-mcp", "darktable.app/Contents/MacOS/darktable-cli"] {
             guard FileManager.default.isExecutableFile(atPath: codeRuntime.appendingPathComponent(relative).path) else {
                 throw AIEditingFailure("当前应用缺少内置 AI 修图组件：\(relative)。请安装包含 AI 修图运行时的 Keeps。")
             }
@@ -444,25 +432,12 @@ import CryptoKit
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         return job
     }
-    private func execArguments(job: URL) -> [String] {
-        var arguments = ["exec", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--json", "-m", model,
-            "-s", "read-only", "-C", job.path, "-o", job.appendingPathComponent("result.json").path]
-        for feature in ["shell_tool", "unified_exec", "apps", "hooks", "plugins", "remote_plugin", "skill_search"] {
-            arguments += ["--disable", feature]
-        }
-        arguments += ["--enable", "skip_host_skill_discovery"]
-        for setting in ["cli_auth_credentials_store=\"file\"", "forced_login_method=\"chatgpt\"", "model_reasoning_effort=\"low\"", "web_search=\"disabled\"", "project_doc_max_bytes=0"] {
-            arguments += ["-c", setting]
-        }
-        return arguments
-    }
     private func writeLog(_ result: AIEditingProcess.Result, job: URL, prefix: String = "") throws {
-        try Data(Self.redacted(result.errors).utf8).write(to: job.appendingPathComponent(prefix + "stderr.log"), options: .atomic)
+        try Data(Self.redacted([result.errors, result.failure].compactMap { $0 }.joined(separator: "\n")).utf8).write(to: job.appendingPathComponent(prefix + "stderr.log"), options: .atomic)
         // Keep protocol events for diagnosis, without embedded image data or credentials.
         let lines = result.output.split(separator: "\n").map { Self.redacted(String($0)) }
         try Data(lines.joined(separator: "\n").utf8).write(to: job.appendingPathComponent(prefix + "events.jsonl"), options: .atomic)
     }
-    // Codex parses overrides as TOML, which does not accept JSON escaped slashes.
     static func json(_ value: Any) throws -> String {
         String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
     }
@@ -658,10 +633,10 @@ struct AIEditingSteps {
     mutating func consume(_ line: String) -> (title: String, floor: Double, ceiling: Double)? {
         guard let data = line.data(using: .utf8),
               let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let kind = event["type"] as? String else { return nil }
-        if kind == "turn.started" { return ("AI 正在观察照片", 0.17, 0.28) }
-        guard kind == "item.started", let item = event["item"] as? [String: Any],
-              item["type"] as? String == "mcp_tool_call", item["server"] as? String == "keeps_color",
+              let kind = event["method"] as? String else { return nil }
+        if kind == "turn/started" { return ("AI 正在观察照片", 0.17, 0.28) }
+        guard kind == "item/started", let parameters = event["params"] as? [String: Any],
+              let item = parameters["item"] as? [String: Any], item["type"] as? String == "mcpToolCall", item["server"] as? String == "keeps_color",
               let tool = item["tool"] as? String else { return nil }
         switch tool {
         case "inspect_photo": return ("生成初始预览，分析曝光与色彩", 0.20, 0.32)

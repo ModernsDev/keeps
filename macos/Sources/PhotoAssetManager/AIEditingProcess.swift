@@ -14,7 +14,7 @@ struct AIEditingFailure: LocalizedError {
     }
 
     static func process(_ result: AIEditingProcess.Result, job: URL) -> AIEditingFailure {
-        let text = (result.errors + "\n" + result.output).lowercased()
+        let text = (result.errors + "\n" + (result.failure ?? result.output)).lowercased()
         func contains(_ patterns: [String]) -> Bool { patterns.contains { text.contains($0) } }
         let message: String
         if contains(["error loading config", "failed to parse", "invalid type:"]) {
@@ -105,8 +105,9 @@ private final class AIProcessOutput: @unchecked Sendable {
 }
 
 @MainActor final class AIEditingProcess {
-    struct Result { let exitCode: Int32; let output: String; let errors: String }
+    struct Result { let exitCode: Int32; let output: String; let errors: String; var failure: String? = nil }
     private var process: Process?
+    private var inputHandle: FileHandle?
     private var cancelled = false
     private(set) var lastOutput = ""
     private(set) var lastErrors = ""
@@ -120,8 +121,9 @@ private final class AIProcessOutput: @unchecked Sendable {
         return environment
     }
 
-    func run(executable: URL, arguments: [String], home: URL, directory: URL, input: String? = nil,
-             timeout: TimeInterval, progress: ((String) -> Void)? = nil, onEvent: ((String) -> Void)? = nil) async throws -> Result {
+    func run(executable: URL, arguments: [String], home: URL, directory: URL, input: String? = nil, keepInputOpen: Bool = false,
+             timeout: TimeInterval, onEvent: ((String) -> Void)? = nil,
+             cancellationError: (() -> Error?)? = nil) async throws -> Result {
         guard process == nil else { throw AIEditingFailure("已有 AI 进程正在运行。") }
         cancelled = false
         lastOutput = ""; lastErrors = ""
@@ -138,7 +140,7 @@ private final class AIProcessOutput: @unchecked Sendable {
             }
             lastOutput = output.text(); lastErrors = errors.text()
             try? inputPipe.fileHandleForWriting.close()
-            process = nil
+            process = nil; inputHandle = nil
         }
         try child.run()
         process = child
@@ -152,13 +154,17 @@ private final class AIProcessOutput: @unchecked Sendable {
                 collector.finish()
             }
         }
-        if let input { try inputPipe.fileHandleForWriting.write(contentsOf: Data(input.utf8)) }
-        try inputPipe.fileHandleForWriting.close()
+        // A child that exits mid-conversation must surface as EPIPE, not terminate Keeps.
+        guard fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        inputHandle = inputPipe.fileHandleForWriting
+        if let input { try send(input) }
+        if !keepInputOpen { try closeInput() }
         let deadline = Date().addingTimeInterval(timeout)
-        var stoppedError: AIEditingFailure?
+        var stoppedError: Error?
         while child.isRunning {
             for line in output.drainLines() { onEvent?(line) }
-            progress?(output.text() + "\n" + errors.text())
             if cancelled || Task.isCancelled || Date() >= deadline {
                 let wasCancelled = cancelled || Task.isCancelled
                 let descendants = processTree(child.processIdentifier)
@@ -166,7 +172,7 @@ private final class AIProcessOutput: @unchecked Sendable {
                 let stopDeadline = Date().addingTimeInterval(3)
                 while child.isRunning && Date() < stopDeadline { try? await Task.sleep(for: .milliseconds(100)) }
                 for pid in descendants.reversed() { Darwin.kill(pid, SIGKILL) }
-                stoppedError = AIEditingFailure(wasCancelled ? "操作已取消。" : "操作超时，请检查网络后重试。")
+                stoppedError = cancellationError?() ?? AIEditingFailure(wasCancelled ? "操作已取消。" : "操作超时，请检查网络后重试。")
                 break
             }
             try? await Task.sleep(for: .milliseconds(100))
@@ -177,12 +183,21 @@ private final class AIProcessOutput: @unchecked Sendable {
             try? await Task.sleep(for: .milliseconds(20))
         }
         for line in output.drainLines() { onEvent?(line) }
-        progress?(output.text() + "\n" + errors.text())
         if let stoppedError { throw stoppedError }
         return Result(exitCode: child.terminationStatus, output: output.text(), errors: errors.text())
     }
 
     func cancel() { cancelled = true }
+
+    func send(_ message: String) throws {
+        guard let inputHandle else { throw AIEditingFailure("AI 进程输入已关闭。") }
+        try inputHandle.write(contentsOf: Data(message.utf8))
+    }
+
+    func closeInput() throws {
+        try inputHandle?.close()
+        inputHandle = nil
+    }
 
     func stopForExit() {
         cancelled = true

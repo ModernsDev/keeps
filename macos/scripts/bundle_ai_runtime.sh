@@ -19,7 +19,7 @@ if [[ "$CODEX_BINARY" != /* || "$DARKTABLE_APP" != /* ]]; then
     exit 1
 fi
 if [[ ! -f "$CODEX_BINARY" || ! -x "$CODEX_BINARY" || ! -x "$DARKTABLE_APP/Contents/MacOS/darktable-cli" || ! -f "$DARKTABLE_APP/Contents/Info.plist" ]]; then
-    echo "AI runtime inputs must contain executable Codex and a complete darktable.app." >&2
+    echo "AI runtime inputs must contain executable codex-app-server and a complete darktable.app." >&2
     exit 1
 fi
 
@@ -40,7 +40,7 @@ RUNTIME_DIR="$RESOURCES_DIR/AIEditing"
 HELPERS_DIR="$(dirname "$RESOURCES_DIR")/Helpers"
 mkdir -p "$RUNTIME_DIR" "$HELPERS_DIR"
 python3 "$ROOT_DIR/scripts/prepare_sky_model.py" "$RUNTIME_DIR"
-cp "$CODEX_BINARY" "$HELPERS_DIR/codex"
+cp "$CODEX_BINARY" "$HELPERS_DIR/codex-app-server"
 cp "$CODE_MODE_HOST" "$HELPERS_DIR/codex-code-mode-host"
 cp "$HELPER_BIN_DIR/keeps-color-mcp" "$HELPERS_DIR/keeps-color-mcp"
 cp "$ROOT_DIR/ColorTools/Skills/keeps-color/SKILL.md" "$RUNTIME_DIR/SKILL.md"
@@ -54,7 +54,7 @@ rm -rf "$HELPERS_DIR/darktable.app"
 chmod -R u+w "$HELPERS_DIR/darktable.app"
 /usr/bin/xattr -rc "$HELPERS_DIR/darktable.app"
 python3 "$ROOT_DIR/scripts/trim_darktable.py" "$HELPERS_DIR/darktable.app"
-chmod +x "$HELPERS_DIR/codex-code-mode-host" "$HELPERS_DIR/codex" "$HELPERS_DIR/keeps-color-mcp"
+chmod +x "$HELPERS_DIR/codex-code-mode-host" "$HELPERS_DIR/codex-app-server" "$HELPERS_DIR/keeps-color-mcp"
 
 # Sign nested code before its containing bundles.
 python3 - "$RUNTIME_DIR" "$CODEX_BINARY" "$DARKTABLE_APP" "$HELPERS_DIR" "$SIGNING_IDENTITY" "$ROOT_DIR/AIHelper.entitlements" "$ROOT_DIR/AICodeModeHost.entitlements" <<'PY'
@@ -80,7 +80,7 @@ def digest(path):
     return hasher.hexdigest()
 
 source_hashes = {
-    "codex": digest(codex_source),
+    "codex-app-server": digest(codex_source),
     "codex-code-mode-host": digest(codex_source.parent / "codex-code-mode-host"),
     "darktable-cli": digest(darktable_source / "Contents/MacOS/darktable-cli"),
 }
@@ -105,7 +105,7 @@ for path in sorted(bundles, key=lambda item: len(item.parts), reverse=True):
         command += ["--entitlements", entitlements]
     subprocess.run(command + [str(path)], check=True)
 subprocess.run(["codesign", "--verify", "--deep", "--strict", str(helpers / "darktable.app")], check=True)
-for name in ("codex", "codex-code-mode-host", "keeps-color-mcp"):
+for name in ("codex-app-server", "codex-code-mode-host", "keeps-color-mcp"):
     subprocess.run(["codesign", "--verify", "--strict", str(helpers / name)], check=True)
 
 with (helpers / "darktable.app/Contents/Info.plist").open("rb") as stream:
@@ -113,7 +113,7 @@ with (helpers / "darktable.app/Contents/Info.plist").open("rb") as stream:
 codex_version = subprocess.run([str(codex_source), "--version"], check=True,
                                capture_output=True, text=True, timeout=30).stdout.strip()
 if os.environ.get("CONFIGURATION") == "Release":
-    if codex_version != "codex-cli 0.179.0" or darktable_info.get("CFBundleShortVersionString") != "5.6.2":
+    if codex_version != "codex-app-server 0.179.0" or darktable_info.get("CFBundleShortVersionString") != "5.6.2":
         raise RuntimeError("Release requires Codex 0.179.0 and darktable 5.6.2")
     # The host has no --version flag; pin the verified official arm64 release bytes.
     if source_hashes["codex-code-mode-host"] != "688664cd7a94fd10e14f5620356fef2114141ddd419e0da50c7d6aacffd332cf":
@@ -122,7 +122,7 @@ manifest = {
     "schemaVersion": 1,
     "distribution": "embedded",
     "architecture": "arm64",
-    "codex": {"version": codex_version, "sourceURL": "https://github.com/openai/codex/tree/rust-v0.179.0", "sourceSHA256": source_hashes["codex"]},
+    "codexAppServer": {"version": codex_version, "sourceURL": "https://github.com/openai/codex/tree/rust-v0.179.0", "sourceSHA256": source_hashes["codex-app-server"]},
     "codexCodeModeHost": {"version": "0.179.0", "sourceURL": "https://github.com/openai/codex/tree/rust-v0.179.0", "sourceSHA256": source_hashes["codex-code-mode-host"]},
     "darktable": {"version": darktable_info.get("CFBundleShortVersionString"),
                   "sourceURL": "https://github.com/darktable-org/darktable/tree/release-5.6.2", "sourceCLISHA256": source_hashes["darktable-cli"]},
@@ -131,7 +131,7 @@ manifest = {
 
 }
 (runtime / "ThirdPartyNotices.txt").write_text(
-    "Codex and codex-code-mode-host 0.179.0 — Apache-2.0\n"
+    "codex-app-server and codex-code-mode-host 0.179.0 — Apache-2.0\n"
     "https://github.com/openai/codex/blob/rust-v0.179.0/LICENSE\n"
     "Corresponding source: https://github.com/openai/codex/tree/rust-v0.179.0\n\n"
     "darktable 5.6.2 — GPL-3.0-or-later\n"

@@ -90,7 +90,7 @@ class AIRuntimePackagingTests(unittest.TestCase):
     def test_release_requires_signing_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            codex = root / "codex"
+            codex = root / "codex-app-server"
             darktable = root / "darktable.app"
             cli = darktable / "Contents/MacOS/darktable-cli"
             cli.parent.mkdir(parents=True)
@@ -106,7 +106,7 @@ class AIRuntimePackagingTests(unittest.TestCase):
     def test_missing_code_mode_host_fails_before_build(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            codex = root / "codex"
+            codex = root / "codex-app-server"
             darktable = root / "darktable.app"
             cli = darktable / "Contents/MacOS/darktable-cli"
             cli.parent.mkdir(parents=True)
@@ -123,7 +123,7 @@ class AIRuntimePackagingTests(unittest.TestCase):
     def test_incomplete_configuration_fails_without_creating_runtime(self):
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary)
-            for inputs in ({"KEEPS_CODEX_BINARY": "/missing/codex"},
+            for inputs in ({"KEEPS_CODEX_BINARY": "/missing/codex-app-server"},
                            {"KEEPS_DARKTABLE_APP": "/missing/darktable.app"}):
                 with self.subTest(inputs=inputs):
                     result = self.run_bundle(destination, **inputs)
@@ -134,11 +134,11 @@ class AIRuntimePackagingTests(unittest.TestCase):
     def test_relative_and_missing_inputs_fail_before_build(self):
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary)
-            relative = self.run_bundle(destination, KEEPS_CODEX_BINARY="codex",
+            relative = self.run_bundle(destination, KEEPS_CODEX_BINARY="codex-app-server",
                                        KEEPS_DARKTABLE_APP="darktable.app")
             self.assertNotEqual(relative.returncode, 0)
             self.assertIn("absolute paths", relative.stderr)
-            missing = self.run_bundle(destination, KEEPS_CODEX_BINARY="/missing/codex",
+            missing = self.run_bundle(destination, KEEPS_CODEX_BINARY="/missing/codex-app-server",
                                       KEEPS_DARKTABLE_APP="/missing/darktable.app")
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("complete darktable.app", missing.stderr)
