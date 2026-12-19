@@ -21,10 +21,10 @@ struct AIEditingPrice: Codable, Equatable, Sendable {
     let output: Double
 
     static func standardEstimate(model: String) -> Self? {
-        guard model == "gpt-6-luna" else { return nil }
-        return Self(model: model, tier: "Standard · 短上下文", verifiedDate: "2026-10-08",
+        guard model == "gpt-6.3-astra" else { return nil }
+        return Self(model: model, tier: "Standard · 短上下文", verifiedDate: "2026-12-19",
                     source: "https://developers.openai.com/api/docs/pricing",
-                    input: 0.10, cachedInput: 0.01, cacheWriteInput: 0.125, output: 0.50)
+                    input: 8, cachedInput: 0.40, cacheWriteInput: 10, output: 40)
     }
 
     func dollars(for usage: AIEditingTokenUsage) -> Double {

@@ -75,7 +75,7 @@ import CryptoKit
         let script = "trap 'printf \"%s\\n\" \"" + event.replacingOccurrences(of: "\"", with: "\\\"") + "\"; exit 0' TERM; printf 'ready\\n'; while :; do :; done"
         let process = AIEditingProcess()
         let usage = AIEditingUsageStore(root: root)
-        let attempt = try usage.begin(model: "gpt-6-luna", account: nil, job: root)
+        let attempt = try usage.begin(model: "gpt-6.3-astra", account: nil, job: root)
         var eventIndex = 0
         var receivedReady = false
         await #expect(throws: (any Error).self) {
