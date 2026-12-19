@@ -56,7 +56,7 @@ Rust 主要模块：
 
 ## 客户端边界
 
-macOS 使用标准 Settings scene（⌘,）配置 Keeps Server 的服务地址、资料库和访问令牌；先验证服务鉴权与资产查询，成功后才持久化并切换连接。设置的“来源”页管理已登记目录的追踪范围；主界面顶部的紧凑任务栏每 5 秒读取 `/libraries/{library}/task-status`，仅在后台任务等待、执行或失败时显示；可在主界面展开详情，并一键复制完整错误。任务状态只查询已提交作业，不将缓存、身份或 GC 积压视为后台任务。显示当前步骤，失败照片任务可在任务栏明确重试；未发现的文件不虚构总数。任务完成且无错误后自动隐藏。设置不管理 NAS 设备、SMB 挂载或 SSH 登录。
+macOS 使用标准 Settings scene（⌘,）通过 Google 登录选择资料库，或手动配置服务地址、资料库和共享令牌；先验证服务鉴权与资产查询，成功后才持久化并切换连接。设置的“来源”页管理已登记目录的追踪范围；主界面顶部的紧凑任务栏每 5 秒读取 `/libraries/{library}/task-status`，仅在后台任务等待、执行或失败时显示；可在主界面展开详情，并一键复制完整错误。任务状态只查询已提交作业，不将缓存、身份或 GC 积压视为后台任务。显示当前步骤，失败照片任务可在任务栏明确重试；未发现的文件不虚构总数。任务完成且无错误后自动隐藏。设置不管理 NAS 设备、SMB 挂载或 SSH 登录。
 
 macOS 查询、两端修改及 iOS 修订号检查经过 `shared/Sources/KeepsAPI/KeepsClient.swift`；iOS 离线包任务、下载与导入由共享包的 `KeepsOfflineRebuild` 执行。iOS 浏览查询经过 `KeepsLibraryDatabase`，在 Application Support/Keeps/Catalogs 保存本地 SQLite，服务器、图库及凭据摘要决定文件身份。客户端不生成、上传或回放 ledger，不扫描原片资料库。macOS 显式导入时枚举所选文件夹并上传照片、视频及关联 XMP；照片通过批次范围的媒体任务 API 生成并上传两级缩略图及必要标准图，视频由 NAS 生成两级缩略图，不占用 Mac 计算租约；用户发起曝光调整时通过 API 下载指定底片，在客户端解码、测光和生成展示图。
 
@@ -160,7 +160,9 @@ Mac 顶栏“导入”（⌘⇧I）选择本机来源文件夹和已有的 NAS �
 
 ## API 契约
 
-业务路由需要共享访问凭据。首期使用单一 NAS 的 Bearer 认证，不声称具备多用户或租户隔离能力。服务仅接受配置的 `KEEPS_LIBRARY_ID`（默认 `local-library`）；鉴权后拒绝未知图库，返回 HTTP 404 / `library_not_found`，包括空库查询和目录写入。图库 ID 不是 NAS 用户名；合法但尚无照片的图库仍返回成功的空列表。预览下载使用服务端签名 URL。
+`cloud/` 是部署在 `keeps.moderns.dev` 的 Cloudflare Worker，只负责 Google 登录、家庭组与资料库目录和令牌签发，照片流量不经过它。资料库归属一个家庭组，组内成员权限相同；家庭组、成员和资料库由 Worker secret `DIRECTORY` 配置。客户端以 PKCE 登录取得会话，再换取仅对单个资料库有效的 24 小时 Ed25519 JWT；剩余不足 12 小时续期，登录服务不可达时继续使用未过期令牌，因此移除成员最长 24 小时后失效。NAS 用 `KEEPS_CLOUD_PUBLIC_KEY` 与 `KEEPS_CLOUD_LIBRARY_ID` 离线验签，不区分成员身份。客户端缓存与离线库以云端资料库 ID 为身份，不随令牌轮换变化。
+
+业务路由接受上述 JWT 或共享访问凭据（供 Linux worker 与手动连接使用）。每个服务实例只提供一个资料库。服务仅接受配置的 `KEEPS_LIBRARY_ID`（默认 `local-library`）；鉴权后拒绝未知图库，返回 HTTP 404 / `library_not_found`，包括空库查询和目录写入。图库 ID 不是 NAS 用户名；合法但尚无照片的图库仍返回成功的空列表。预览下载使用服务端签名 URL。
 
 | API | 用途 |
 | --- | --- |

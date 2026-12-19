@@ -16,6 +16,7 @@ python3 deploy/spk/pack.py --payload /tmp/keeps-native-payload --output /tmp/Kee
 - `ORIGINAL_ROOT`：NAS 上已存在的原片根目录，与服务状态目录分离；显式导入需要目标目录可写，原片字节不可变。
 - `CONTROL_PLANE_PUBLIC_BASE_URL`：客户端可达的服务地址。
 - `KEEPS_ACCESS_TOKEN`：至少 32 字节的共享访问凭据。
+- `KEEPS_CLOUD_PUBLIC_KEY`（Ed25519 公钥的无填充 base64url，即 JWK 的 `x`）与 `KEEPS_CLOUD_LIBRARY_ID`（云端资料库 ID）成对设置，启用 JWT 离线验签。共享令牌仍必需。
 - `CONTROL_PLANE_AUTO_CREATE_SCHEMA=1`：新空库初始化；现有库设 `0`，升级前备份并执行 `keeps-server migrate`。
 - `KEEPS_LIBRARY_ID`：可选，首次启动时为该资料库追踪原片根目录；已停用目录不会因重启重新启用。
 - `TZ`：无时区 EXIF 的解释时区，迁移时与旧客户端保持一致。

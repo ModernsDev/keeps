@@ -5,7 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 
-GROUPS = ('server', 'python', 'shared', 'macos', 'ios')
+GROUPS = ('cloud', 'server', 'python', 'shared', 'macos', 'ios')
 # These workflows never run inside CI; each only concerns the platform it releases or scans.
 WORKFLOWS = {
     '.github/workflows/release-nas.yml': ('server', 'python'),
@@ -23,6 +23,8 @@ def affected(paths):
             continue
         if path in WORKFLOWS:
             selected.update(WORKFLOWS[path])
+        elif path.startswith('cloud/'):
+            selected.add('cloud')
         elif path.startswith('server/') or path.startswith('deploy/'):
             selected.update(('server', 'python'))
         elif path.startswith('control_plane/'):

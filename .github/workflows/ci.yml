@@ -21,6 +21,7 @@ jobs:
       contents: read
       actions: read
     outputs:
+      cloud: ${{ steps.scope.outputs.cloud }}
       server: ${{ steps.scope.outputs.server }}
       python: ${{ steps.scope.outputs.python }}
       shared: ${{ steps.scope.outputs.shared }}
@@ -56,6 +57,23 @@ jobs:
           python -m pip install 'PyJWT[crypto]>=2.10,<3'
           bash -n scripts/testflight.sh
           python scripts/test_app_store_connect.py
+
+  cloud:
+    name: Cloud login
+    needs: scope
+    if: needs.scope.outputs.cloud == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm test
 
   server:
     name: Rust server
@@ -276,7 +294,7 @@ jobs:
   keeps-ci-gate:
     name: keeps-ci-gate
     if: ${{ always() }}
-    needs: [scope, checks, server, shared, macos, macos_xcode, ios, ios_xcode, python]
+    needs: [scope, checks, cloud, server, shared, macos, macos_xcode, ios, ios_xcode, python]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -296,7 +314,7 @@ jobs:
                   failures.append(f"{name}: expected success, got {result}")
 
           scope = jobs["scope"]["outputs"]
-          for name in ("server", "shared", "macos", "macos_xcode", "ios", "ios_xcode", "python"):
+          for name in ("cloud", "server", "shared", "macos", "macos_xcode", "ios", "ios_xcode", "python"):
               required = scope.get(name.removesuffix("_xcode"))
               if required not in {"true", "false"}:
                   failures.append(f"{name}: invalid scope {required!r}")

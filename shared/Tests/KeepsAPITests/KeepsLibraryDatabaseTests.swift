@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLite3
 import Testing
@@ -9,6 +10,93 @@ struct KeepsLibraryDatabaseTests {
     private func root() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) }
     private func asset(_ n: Int, paths: [String] = []) -> KeepsAsset {
         KeepsAsset(id: UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", n))!, captureTime: "2026-01-01", cameraMake: "", cameraModel: "Camera", lensModel: "", originalFilename: "photo\(n).jpg", contentFingerprint: "hash", metadataFingerprint: "meta", rating: 3, flagState: "picked", colorLabel: nil, tags: ["travel"], createdAt: "2026-01-01", updatedAt: "2026-01-01", trashed: false, preview: nil, paths: paths)
+    }
+
+    @Test(arguments: [true, false])
+    func accountMigrationPreservesAssetsReplicaAndPendingWork(targetExists: Bool) throws {
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        let credentials = MemoryCredentials()
+        let root = root()
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let catalogs = root.appendingPathComponent("Catalogs")
+        let cloud = KeepsConfiguration(baseURL: URL(string: "https://NAS.example:443/")!, libraryID: configuration.libraryID, cloudLibraryID: "cloud")
+        try KeepsSettings.save(configuration, defaults: defaults, credentials: credentials, root: root)
+        let writer = try KeepsLibraryDatabase(configuration: configuration, rootDirectory: catalogs)
+        let reader = try KeepsLibraryDatabase(configuration: configuration, rootDirectory: catalogs)
+        let originalURL = writer.fileURL
+        let legacy = try JSONEncoder().encode([configuration.baseURL.absoluteString, configuration.libraryID, configuration.accessCredential ?? ""])
+        let hash = SHA256.hash(data: legacy).map { String(format: "%02x", $0) }.joined()
+        #expect(originalURL.lastPathComponent == hash + ".sqlite")
+        try writer.ingest([asset(1)])
+        try writer.completeSync(revision: 17, isStable: true)
+        var replica = try writer.replicaID()
+        if targetExists {
+            let target = try KeepsLibraryDatabase(configuration: cloud, rootDirectory: catalogs)
+            try target.ingest([asset(2)])
+            try target.completeSync(revision: 22, isStable: true)
+            replica = try target.replicaID()
+        }
+        let folders = [("OfflineRebuild", "job.json", configuration.offlineRebuildKey, cloud.offlineRebuildKey),
+                       ("AICulling", "session.json", configuration.aiCullingKey, cloud.aiCullingKey)]
+        for (folder, file, old, new) in folders {
+            for key in targetExists ? [old, new] : [old] {
+                let directory = root.appendingPathComponent(folder + "/" + key)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try Data(key.utf8).write(to: directory.appendingPathComponent(file))
+            }
+        }
+        try KeepsSettings.save(cloud, defaults: defaults, credentials: credentials, root: root)
+        #expect(try KeepsSettings.load(defaults: defaults, credentials: credentials) == cloud)
+        #expect(credentials.read("access-credential") == nil)
+        let migrated = try KeepsLibraryDatabase(configuration: cloud, rootDirectory: catalogs)
+        #expect(try migrated.replicaID() == replica)
+        #expect(try migrated.revision == (targetExists ? 22 : 17))
+        #expect(try migrated.assets(query: KeepsAssetQuery()).items.map(\.id) == [asset(targetExists ? 2 : 1).id])
+        #expect(FileManager.default.fileExists(atPath: originalURL.path) == targetExists)
+        #expect(reader.fileURL == (targetExists ? originalURL : migrated.fileURL))
+        try writer.replaceHiddenDirectories(["/test"])
+        #expect(try reader.hiddenDirectories() == ["/test"])
+        #expect(try migrated.hiddenDirectories().contains("/test") == !targetExists)
+        for (folder, file, old, new) in folders {
+            let url = root.appendingPathComponent(folder + "/" + new + "/" + file)
+            #expect(try Data(contentsOf: url) == Data((targetExists ? new : old).utf8))
+        }
+        try KeepsSettings.save(configuration, defaults: defaults, credentials: credentials, root: root)
+        #expect(try KeepsSettings.load(defaults: defaults, credentials: credentials) == configuration)
+    }
+
+    @Test func credentialFailureRestoresManualCatalogAndJob() throws {
+        struct LockedCredentials: KeepsCredentialStore {
+            let original: MemoryCredentials
+            func read(_ account: String) -> Data? { original.read(account) }
+            func write(_ data: Data?, for account: String) throws { throw CocoaError(.fileWriteNoPermission) }
+        }
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        let credentials = MemoryCredentials()
+        let root = root()
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try KeepsSettings.save(configuration, defaults: defaults, credentials: credentials, root: root)
+        let db = try KeepsLibraryDatabase(configuration: configuration, rootDirectory: root.appendingPathComponent("Catalogs"))
+        let url = db.fileURL
+        try db.completeSync(revision: 14, isStable: true)
+        let job = root.appendingPathComponent("OfflineRebuild/" + configuration.offlineRebuildKey)
+        try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
+        let cloud = KeepsConfiguration(baseURL: configuration.baseURL, libraryID: configuration.libraryID, cloudLibraryID: "cloud")
+        #expect(throws: CocoaError.self) {
+            try KeepsSettings.save(cloud, defaults: defaults, credentials: LockedCredentials(original: credentials), root: root)
+        }
+        #expect(try KeepsSettings.load(defaults: defaults, credentials: credentials) == configuration)
+        #expect(db.fileURL == url)
+        #expect(try db.revision == 14)
+        #expect(FileManager.default.fileExists(atPath: job.path))
     }
 
     private func sql(_ url: URL, _ sql: String) throws {

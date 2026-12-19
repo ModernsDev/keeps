@@ -3,11 +3,19 @@ import Foundation
 public struct KeepsConfiguration: Equatable, Sendable {
     public var baseURL: URL
     public var libraryID: String
-    public var accessCredential: String?
-    public init(baseURL: URL, libraryID: String, accessCredential: String? = nil) {
+    public var accessCredential: String? {
+        didSet { if cloudLibraryID != nil { accessCredential = nil } }
+    }
+    public var cloudLibraryID: String? {
+        didSet { if cloudLibraryID != nil { accessCredential = nil } }
+    }
+    public var cacheIdentity: String { cloudLibraryID ?? accessCredential ?? "" }
+
+    public init(baseURL: URL, libraryID: String, accessCredential: String? = nil, cloudLibraryID: String? = nil) {
         self.baseURL = baseURL
         self.libraryID = libraryID
-        self.accessCredential = accessCredential
+        self.cloudLibraryID = cloudLibraryID
+        self.accessCredential = cloudLibraryID == nil ? accessCredential : nil
     }
 }
 

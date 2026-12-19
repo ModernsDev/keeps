@@ -60,17 +60,17 @@ public actor KeepsOfflineRebuild {
         var error: String?
     }
     private let session: URLSession
+    private let account: KeepsAccount
     private let cache: PreviewCache
     private let browsingCache: PreviewCache
-    public init(session: URLSession = KeepsClient.apiSession, cache: PreviewCache = .thumbnails, browsingCache: PreviewCache = .browsing) {
+    public init(session: URLSession = KeepsClient.apiSession, cache: PreviewCache = .thumbnails, browsingCache: PreviewCache = .browsing, account: KeepsAccount = .shared) {
+        self.account = account
         self.session = session; self.cache = cache; self.browsingCache = browsingCache
     }
     public func run(configuration: KeepsConfiguration, databaseRoot: URL? = nil, includeThumbnails: Bool = true, forceRebuild: Bool = false,
                     progress: @escaping @Sendable (Progress) async -> Void = { _ in }) async throws -> KeepsOfflineManifest {
-        let identity = Data((configuration.baseURL.absoluteString + "\n" + configuration.libraryID + "\n" + (configuration.accessCredential ?? "")).utf8)
-        let key = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
         let base = databaseRoot ?? URL.applicationSupportDirectory.appendingPathComponent("Keeps")
-        let root = base.appendingPathComponent("OfflineRebuild/" + key)
+        let root = base.appendingPathComponent("OfflineRebuild/" + configuration.offlineRebuildKey)
         for include in [true, false] {
             let legacyIdentity = Data((configuration.baseURL.absoluteString + "\n" + configuration.libraryID + "\n" + String(include)).utf8)
             let legacyKey = SHA256.hash(data: legacyIdentity).map { String(format: "%02x", $0) }.joined()
@@ -127,7 +127,7 @@ public actor KeepsOfflineRebuild {
         let existing = (try? archive.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
         guard existing <= size else { throw failure("离线包断点长度错误") }
         if existing < size {
-            var request = try request(configuration, method: "GET", suffix: [job.id.uuidString, "download"])
+            var request = try await request(configuration, method: "GET", suffix: [job.id.uuidString, "download"])
             if existing > 0 { request.setValue("bytes=\(existing)-", forHTTPHeaderField: "Range") }
             request.setValue("\"\(digest)\"", forHTTPHeaderField: "If-Match")
             do {
@@ -201,24 +201,24 @@ public actor KeepsOfflineRebuild {
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: ["generation": generation, "revision": revision])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let token = configuration.accessCredential { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let (data, response) = try await session.data(for: request)
+        if let token = try await configuration.authorization(account: account) { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        let (data, response) = try await session.data(for: request, delegate: KeepsRequestDelegate.sameOrigin)
         guard let response = response as? HTTPURLResponse else { throw KeepsAPIError.invalidResponse }
         guard (200..<300).contains(response.statusCode) else { throw KeepsAPIError.http(response.statusCode, String(decoding: data, as: UTF8.self)) }
     }
 
-    private func request(_ configuration: KeepsConfiguration, method: String, suffix: [String], parameters: Parameters? = nil) throws -> URLRequest {
+    private func request(_ configuration: KeepsConfiguration, method: String, suffix: [String], parameters: Parameters? = nil) async throws -> URLRequest {
         var url = configuration.baseURL
         for part in ["libraries", configuration.libraryID, "offline-rebuild"] + suffix { url.appendPathComponent(part) }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.cachePolicy = .reloadIgnoringLocalCacheData
         if method == "POST" { request.httpBody = try JSONEncoder().encode(parameters); request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        if let token = configuration.accessCredential { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let token = try await configuration.authorization(account: account) { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         return request
     }
     private func fetch(_ configuration: KeepsConfiguration, method: String, suffix: [String], parameters: Parameters? = nil) async throws -> Job {
-        let (data, response) = try await session.data(for: request(configuration, method: method, suffix: suffix, parameters: parameters))
+        let (data, response) = try await session.data(for: request(configuration, method: method, suffix: suffix, parameters: parameters), delegate: KeepsRequestDelegate.sameOrigin)
         guard let response = response as? HTTPURLResponse else { throw KeepsAPIError.invalidResponse }
         guard (200..<300).contains(response.statusCode) else { throw KeepsAPIError.http(response.statusCode, String(decoding: data, as: UTF8.self)) }
         return try JSONDecoder().decode(Job.self, from: data)
@@ -301,7 +301,7 @@ public actor KeepsOfflineRebuild {
     }
 }
 
-private final class OfflineFileDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+private final class OfflineFileDownload: KeepsRequestDelegate, URLSessionDataDelegate, @unchecked Sendable {
     private let file: URL
     private let offset: Int64
     private let total: Int64
@@ -490,7 +490,7 @@ struct OfflineDownloadReceipt: Codable, Equatable {
 }
 
 #if os(iOS)
-private final class OfflineBackgroundDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+private final class OfflineBackgroundDownload: KeepsRequestDelegate, URLSessionDownloadDelegate, @unchecked Sendable {
     static let shared = OfflineBackgroundDownload()
     static let identifier = "local.keeps.offline-downloads.v1"
     private let queue = DispatchQueue(label: "local.keeps.offline-downloads")

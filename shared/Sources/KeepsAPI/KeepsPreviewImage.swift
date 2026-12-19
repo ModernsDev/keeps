@@ -30,7 +30,7 @@ public struct KeepsPreviewImage: View {
     }
 
     private var placeholderKey: String {
-        "\(identity)|\(configuration?.baseURL.absoluteString ?? "")|\(configuration?.libraryID ?? "")|\(configuration?.accessCredential ?? "")|\(retry)"
+        "\(identity)|\(configuration?.baseURL.absoluteString ?? "")|\(configuration?.libraryID ?? "")|\(configuration?.cacheIdentity ?? "")|\(retry)"
     }
 
     public var body: some View {
@@ -81,7 +81,7 @@ public struct KeepsPreviewImage: View {
                     assertionFailure(String(reflecting: error))
                 }
             }
-            .task(id: "\(identity)|\(asset.browseThumbnail?.version ?? "")|\(configuration?.baseURL.absoluteString ?? "")|\(configuration?.libraryID ?? "")|\(configuration?.accessCredential ?? "")|\(loadStandard)|\(maxPixelSize)|\(standardPixels)|\(retry)") {
+            .task(id: "\(identity)|\(asset.browseThumbnail?.version ?? "")|\(configuration?.baseURL.absoluteString ?? "")|\(configuration?.libraryID ?? "")|\(configuration?.cacheIdentity ?? "")|\(loadStandard)|\(maxPixelSize)|\(standardPixels)|\(retry)") {
                 await load(maxPixelSize: maxPixelSize, standardPixels: standardPixels)
             }
         }

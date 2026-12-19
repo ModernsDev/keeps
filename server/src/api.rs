@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{previews::PreviewStorage, store::Store};
-use anyhow::Context;
+use anyhow::{Context, bail, ensure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
@@ -10,8 +10,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, crypto::rust_crypto::DEFAULT_PROVIDER};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256, digest::CtOutput};
 use tower_http::trace::TraceLayer;
 
 pub struct AppState {
@@ -68,7 +71,60 @@ impl IntoResponse for ApiError {
     }
 }
 
+pub struct CloudAuth {
+    key: DecodingKey,
+    validation: Validation,
+}
+
+impl CloudAuth {
+    pub fn parse(public_key: Option<&str>, library: Option<&str>) -> anyhow::Result<Option<Self>> {
+        let (public_key, library) = match (public_key, library) {
+            (None, None) => return Ok(None),
+            (Some(key), Some(id)) => (key, id),
+            _ => bail!("KEEPS_CLOUD_PUBLIC_KEY and KEEPS_CLOUD_LIBRARY_ID must be set together"),
+        };
+        ensure!(
+            !matches!(library, "" | "." | "..")
+                && !library.contains(['/', '\\', '?', '#'])
+                && !library.contains(char::is_whitespace)
+                && !library.contains(char::is_control),
+            "invalid KEEPS_CLOUD_LIBRARY_ID"
+        );
+        let raw = URL_SAFE_NO_PAD
+            .decode(public_key)
+            .context("invalid KEEPS_CLOUD_PUBLIC_KEY")?;
+        ensure!(
+            raw.len() == 32,
+            "KEEPS_CLOUD_PUBLIC_KEY must decode to 32 bytes"
+        );
+        let key = DecodingKey::from_ed_der(&raw);
+        (DEFAULT_PROVIDER.verifier_factory)(&Algorithm::EdDSA, &key)
+            .context("invalid Ed25519 KEEPS_CLOUD_PUBLIC_KEY")?;
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.set_issuer(&["https://keeps.moderns.dev"]);
+        validation.set_audience(&[library]);
+        validation.leeway = 60;
+        Ok(Some(Self { key, validation }))
+    }
+
+    fn accepts(&self, token: &str) -> bool {
+        jsonwebtoken::decode::<Value>(token, &self.key, &self.validation).is_ok_and(|data| {
+            data.claims["sub"]
+                .as_str()
+                .is_some_and(|sub| !sub.trim().is_empty())
+                && data.claims["iss"].is_string()
+                && data.claims["aud"].is_string()
+                && data.claims["exp"].is_u64()
+        })
+    }
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
+    router_with_cloud(state, None)
+}
+
+pub fn router_with_cloud(state: Arc<AppState>, cloud: Option<CloudAuth>) -> Router {
     let protected = Router::new()
         .merge(crate::remote_worker::router())
         .merge(crate::edits::router())
@@ -179,7 +235,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/libraries/{library}/jobs", get(jobs))
         .route("/libraries/{library}/jobs/{job}/retry", post(retry_job))
         .route("/derivatives/{asset}", get(derivative_metadata))
-        .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
+        .route_layer(middleware::from_fn_with_state(
+            (state.clone(), cloud.map(Arc::new)),
+            authenticate,
+        ));
     Router::new()
         .merge(protected)
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
@@ -199,18 +258,21 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 async fn authenticate(
-    State(state): State<Arc<AppState>>,
+    State((state, cloud)): State<(Arc<AppState>, Option<Arc<CloudAuth>>)>,
     Path(params): Path<HashMap<String, String>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let expected = format!("Bearer {}", state.access_token);
-    if request
+    let token = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
-        != Some(expected.as_str())
-    {
+        .and_then(|h| h.strip_prefix("Bearer "));
+    let digest = |value: &str| CtOutput::<Sha256>::from(Sha256::digest(value));
+    if !token.is_some_and(|token| {
+        digest(token) == digest(&state.access_token)
+            || cloud.is_some_and(|auth| auth.accepts(token))
+    }) {
         return ApiError(
             StatusCode::UNAUTHORIZED,
             "unauthorized".into(),

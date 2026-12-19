@@ -1,0 +1,13 @@
+{
+  "name": "keeps-cloud",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "account_id": "fbe7c8030906ad466c3b24bf7949f8dc",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "keeps.moderns.dev", "custom_domain": true }],
+  "durable_objects": {
+    "bindings": [{ "name": "STORE", "class_name": "Store" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Store"] }]
+}

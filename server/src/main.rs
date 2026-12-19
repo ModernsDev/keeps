@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use keeps_server::{
-    api::{AppState, router},
+    api::{AppState, CloudAuth, router_with_cloud},
     jobs::Jobs,
     media::MediaProcessor,
     previews::PreviewStorage,
@@ -69,6 +69,15 @@ async fn main() -> Result<()> {
     if access_token.len() < 32 {
         bail!("KEEPS_ACCESS_TOKEN must be at least 32 bytes");
     }
+    let optional = |name| match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error),
+    };
+    let cloud = CloudAuth::parse(
+        optional("KEEPS_CLOUD_PUBLIC_KEY")?.as_deref(),
+        optional("KEEPS_CLOUD_LIBRARY_ID")?.as_deref(),
+    )?;
     let base_url = env::var("CONTROL_PLANE_PUBLIC_BASE_URL")
         .context("CONTROL_PLANE_PUBLIC_BASE_URL is required")?;
     let previews = Arc::new(PreviewStorage::new(
@@ -145,14 +154,17 @@ async fn main() -> Result<()> {
     tracing::info!(%address, "Keeps Rust server started");
     let http = axum::serve(
         listener,
-        router(Arc::new(AppState {
-            store,
-            previews,
-            jobs: jobs.clone(),
-            access_token,
-            library_id,
-            original_root_names,
-        })),
+        router_with_cloud(
+            Arc::new(AppState {
+                store,
+                previews,
+                jobs: jobs.clone(),
+                access_token,
+                library_id,
+                original_root_names,
+            }),
+            cloud,
+        ),
     )
     .with_graceful_shutdown({
         let stop = stop.clone();

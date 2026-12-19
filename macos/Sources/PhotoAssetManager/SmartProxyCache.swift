@@ -44,7 +44,7 @@ actor SmartProxyCache {
 
     private func directory(_ configuration: KeepsConfiguration) throws -> URL {
         let directory = root.appendingPathComponent(Self.key([
-            configuration.baseURL.absoluteString, configuration.libraryID, configuration.accessCredential ?? ""
+            configuration.baseURL.absoluteString, configuration.libraryID, configuration.cacheIdentity
         ]))
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                               attributes: [.posixPermissions: 0o700])

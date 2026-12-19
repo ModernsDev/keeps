@@ -231,7 +231,7 @@ struct IOSRootView: View {
             }
             ZStack {
                 if library.configuration == nil {
-                    ContentUnavailableView("连接 NAS 图库", systemImage: "externaldrive", description: Text("在连接设置中填写服务地址和访问令牌。"))
+                    ContentUnavailableView("连接 NAS 图库", systemImage: "externaldrive", description: Text("在连接设置中使用 Google 登录。"))
                 } else if !galleryReady && library.timeline.isEmpty {
                     startupScreen
                 } else if library.timeline.isEmpty {
@@ -473,6 +473,7 @@ struct IOSSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                KeepsAccountView(configuration: configuration, isBusy: isChecking) { await connect($0) }
                 Section("离线图库进度") {
                     IOSOfflineProgressView(download: download)
                 }
@@ -486,10 +487,13 @@ struct IOSSettingsView: View {
                         NavigationLink("自动清理设置") { IOSTrashSettingsView(configuration: configuration) }
                     }
                 }
-                Section("NAS 服务") {
-                    TextField("服务地址", text: $baseURL).keyboardType(.URL)
-                    TextField("图库 ID", text: $libraryID)
-                    SecureField("访问令牌", text: $token)
+                Section {
+                    DisclosureGroup("手动连接") {
+                        TextField("服务地址", text: $baseURL).keyboardType(.URL)
+                        TextField("图库 ID", text: $libraryID)
+                        SecureField("访问令牌", text: $token)
+                        Button("验证并保存") { Task { await verifyAndSave() } }
+                    }
                 }.textInputAutocapitalization(.never).autocorrectionDisabled().disabled(isChecking)
                 Section {
                     Text("照片、评分、标签和回收站状态由 NAS 保存。此设备保存可离线浏览的图库副本与图片缓存，联网时从 NAS 同步更新。")
@@ -503,20 +507,12 @@ struct IOSSettingsView: View {
             .navigationTitle("连接设置")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(isChecking) }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("验证并保存") { Task { await verifyAndSave() } }
-                        .disabled(isChecking)
-                }
             }
         }
     }
 
     @MainActor
     private func verifyAndSave() async {
-        guard !isChecking else { return }
-        isChecking = true
-        error = nil
-        defer { isChecking = false }
         do {
             let base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let library = libraryID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -524,14 +520,24 @@ struct IOSSettingsView: View {
             guard let url = URL(string: base), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
                   url.host != nil, url.user == nil, url.password == nil, url.query == nil,
                   url.fragment == nil, !library.isEmpty else { throw KeepsAPIError.invalidConfiguration }
-            let client = KeepsClient(configuration: KeepsConfiguration(baseURL: url, libraryID: library,
-                                                                       accessCredential: credential.isEmpty ? nil : credential))
+            await connect(KeepsConfiguration(baseURL: url, libraryID: library, accessCredential: credential.isEmpty ? nil : credential))
+        } catch { self.error = error.localizedDescription }
+    }
+
+    @MainActor
+    private func connect(_ candidate: KeepsConfiguration) async {
+        guard !isChecking else { return }
+        isChecking = true
+        error = nil
+        defer { isChecking = false }
+        do {
+            let client = KeepsClient(configuration: candidate)
             _ = try await client.counts()
             var probe = KeepsAssetQuery()
             probe.limit = 1
             _ = try await client.assets(query: probe)
             try Task.checkCancellation()
-            try KeepsSettings.save(baseURLString: base, libraryID: library, accessCredential: credential)
+            try KeepsSettings.save(client.configuration)
             didSave()
             dismiss()
         } catch { self.error = error.localizedDescription + "\n" + String(reflecting: error) }

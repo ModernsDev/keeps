@@ -74,7 +74,7 @@ struct IOSPhotoViewer: View {
     private var previewBufferIdentity: String {
         let connection = library.configuration
         return ([connection?.baseURL.absoluteString ?? "", connection?.libraryID ?? "",
-                 connection?.accessCredential ?? ""] + previewBuffer.map {
+                 connection?.cacheIdentity ?? ""] + previewBuffer.map {
             "\($0.id)|\($0.standard?.version ?? "")"
         }).joined(separator: "|")
     }

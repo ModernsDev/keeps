@@ -504,7 +504,7 @@ private final class Fixture {
     }
     deinit { StubProtocol.remove(host: host) }
 }
-private final class StubProtocol: URLProtocol {
+final class StubProtocol: URLProtocol {
     nonisolated(unsafe) private static var handlers: [String: (URLRequest) throws -> (Int, String)] = [:]
     private static let lock = NSLock()
     static func register(host: String, handler: @escaping (URLRequest) throws -> (Int, String)) { lock.lock(); defer { lock.unlock() }; handlers[host] = handler }
@@ -522,7 +522,7 @@ private final class StubProtocol: URLProtocol {
     }
     override func stopLoading() {}
 }
-private extension URLRequest {
+extension URLRequest {
     var bodyData: Data {
         if let httpBody { return httpBody }
         guard let stream = httpBodyStream else { return Data() }

@@ -207,7 +207,7 @@ struct AICullingView: View {
     private var preloadIdentity: String {
         (library.configuration?.baseURL.absoluteString ?? "") + "|" +
         (library.configuration?.libraryID ?? "") + "|" +
-        (library.configuration?.accessCredential ?? "") + "|" +
+        (library.configuration?.cacheIdentity ?? "") + "|" +
         preloadAssets.map { $0.id.uuidString + ($0.standard?.version ?? "") }.joined(separator: ",")
     }
 
