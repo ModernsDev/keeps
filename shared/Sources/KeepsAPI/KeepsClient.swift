@@ -13,12 +13,29 @@ public enum KeepsAPIError: Error, LocalizedError, Sendable {
     }
 }
 
+class KeepsRequestDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    static let sameOrigin = KeepsRequestDelegate()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let source = task.originalRequest?.url, let target = request.url,
+              source.host == target.host,
+              source.scheme == target.scheme && source.port == target.port || source.scheme == "http" && target.scheme == "https" else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 public final class KeepsClient: Sendable {
     // Keep interactive API requests out of the shared preview-download session.
     public static let apiSession = URLSession(configuration: .default)
     public let configuration: KeepsConfiguration
     private let session: URLSession
-    public init(configuration: KeepsConfiguration, session: URLSession = KeepsClient.apiSession) {
+    private let account: KeepsAccount
+    public init(configuration: KeepsConfiguration, session: URLSession = KeepsClient.apiSession, account: KeepsAccount = .shared) {
+        self.account = account
         self.configuration = configuration
         self.session = session
     }
@@ -58,7 +75,7 @@ public final class KeepsClient: Sendable {
         guard parts.count >= 3, Array(parts.suffix(3).prefix(2)) == ["derivatives", "local-playback"],
               let token = parts.last, !token.isEmpty else { throw KeepsAPIError.invalidResponse }
         // The signed token identifies the media; use the same reachable entry point as the API.
-        playback.playbackURL = try makeRequest("GET", ["derivatives", "local-playback", token]).url!
+        playback.playbackURL = try endpoint(["derivatives", "local-playback", token])
         return playback
     }
     public func trimVideo(assetID: UUID, trim: KeepsVideoTrimRequest) async throws -> KeepsVideoTrim {
@@ -68,10 +85,10 @@ public final class KeepsClient: Sendable {
         try await request("GET", library + ["assets", assetID.uuidString, "video-trims", id.uuidString])
     }
     public func downloadVersion(assetID: UUID, contentHash: String, to destination: URL) async throws {
-        var request = try makeRequest("GET", library + ["assets", assetID.uuidString, "versions", contentHash, "download"])
+        var request = try await makeRequest("GET", library + ["assets", assetID.uuidString, "versions", contentHash, "download"])
         request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 3600
-        let (temporary, response) = try await session.download(for: request)
+        let (temporary, response) = try await session.download(for: request, delegate: KeepsRequestDelegate.sameOrigin)
         defer { try? FileManager.default.removeItem(at: temporary) }
         guard let http = response as? HTTPURLResponse else { throw KeepsAPIError.invalidResponse }
         guard 200..<300 ~= http.statusCode else { throw KeepsAPIError.http(http.statusCode, "原片下载失败。") }
@@ -120,11 +137,11 @@ public final class KeepsClient: Sendable {
         try checked.write(to: destination, options: .atomic)
     }
     public func downloadNegative(assetID: UUID, contentHash: String, to destination: URL) async throws {
-        var request = try makeRequest("GET", library + ["assets", assetID.uuidString, "edit", "source"],
+        var request = try await makeRequest("GET", library + ["assets", assetID.uuidString, "edit", "source"],
                                       query: [URLQueryItem(name: "contentHash", value: contentHash)])
         request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 60
-        let (temporary, response) = try await session.download(for: request)
+        let (temporary, response) = try await session.download(for: request, delegate: KeepsRequestDelegate.sameOrigin)
         defer { try? FileManager.default.removeItem(at: temporary) }
         guard let http = response as? HTTPURLResponse else { throw KeepsAPIError.invalidResponse }
         guard 200..<300 ~= http.statusCode else {
@@ -276,12 +293,12 @@ public final class KeepsClient: Sendable {
         try await request("POST", library + ["jobs", id, "retry"])
     }
     public func prepareImport(_ manifest: KeepsImportManifest) async throws -> KeepsImportBatch {
-        let request = try makeRequest("POST", library + ["imports"], body: JSONEncoder().encode(manifest))
-        let (data, response) = try await session.data(for: request)
+        let request = try await makeRequest("POST", library + ["imports"], body: JSONEncoder().encode(manifest))
+        let (data, response) = try await session.data(for: request, delegate: KeepsRequestDelegate.sameOrigin)
         return try JSONDecoder().decode(KeepsImportBatch.self, from: checkedData(data, response))
     }
     public func uploadImportFile(batchID: UUID, fileID: UUID, source: URL, progress: @escaping @Sendable (Int64) -> Void) async throws {
-        var request = try makeRequest("PUT", library + ["imports", batchID.uuidString, "files", fileID.uuidString])
+        var request = try await makeRequest("PUT", library + ["imports", batchID.uuidString, "files", fileID.uuidString])
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 3600
         let (data, response) = try await session.upload(for: request, fromFile: source, delegate: KeepsUploadProgress(progress))
@@ -291,12 +308,12 @@ public final class KeepsClient: Sendable {
         try await request("GET", library + ["imports", batchID.uuidString, "repair-source", taskID])
     }
     public func repairImportFile(batchID: UUID, fileID: UUID, source: URL, sha256: String, replacedSHA256: String) async throws {
-        var request = try makeRequest("PUT", library + ["imports", batchID.uuidString, "files", fileID.uuidString, "repair"])
+        var request = try await makeRequest("PUT", library + ["imports", batchID.uuidString, "files", fileID.uuidString, "repair"])
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(sha256, forHTTPHeaderField: "X-Keeps-Source-SHA256")
         request.setValue(replacedSHA256, forHTTPHeaderField: "X-Keeps-Replaced-SHA256")
         request.timeoutInterval = 3600
-        let (data, response) = try await session.upload(for: request, fromFile: source)
+        let (data, response) = try await session.upload(for: request, fromFile: source, delegate: KeepsRequestDelegate.sameOrigin)
         _ = try checkedData(data, response)
     }
     public func finishImport(id: UUID) async throws -> KeepsImportFinish {
@@ -315,9 +332,9 @@ public final class KeepsClient: Sendable {
         _ = try await send("POST", library + ["worker", "tasks", taskID, "heartbeat"])
     }
     public func downloadWorkerSource(taskID: String, to destination: URL) async throws {
-        var request = try makeRequest("GET", library + ["worker", "tasks", taskID, "source"])
+        var request = try await makeRequest("GET", library + ["worker", "tasks", taskID, "source"])
         request.timeoutInterval = 3600
-        let (temporary, response) = try await session.download(for: request)
+        let (temporary, response) = try await session.download(for: request, delegate: KeepsRequestDelegate.sameOrigin)
         guard let http = response as? HTTPURLResponse else { throw KeepsAPIError.invalidResponse }
         if !(200..<300).contains(http.statusCode) {
             let handle = try FileHandle(forReadingFrom: temporary)
@@ -327,10 +344,10 @@ public final class KeepsClient: Sendable {
         try FileManager.default.moveItem(at: temporary, to: destination)
     }
     public func uploadWorkerMedia(taskID: String, role: String, source: URL) async throws {
-        var request = try makeRequest("PUT", library + ["worker", "tasks", taskID, role])
+        var request = try await makeRequest("PUT", library + ["worker", "tasks", taskID, role])
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 3600
-        let (data, response) = try await session.upload(for: request, fromFile: source)
+        let (data, response) = try await session.upload(for: request, fromFile: source, delegate: KeepsRequestDelegate.sameOrigin)
         _ = try checkedData(data, response)
     }
     public func completeWorker(taskID: String) async throws {
@@ -351,11 +368,11 @@ public final class KeepsClient: Sendable {
         try JSONDecoder().decode(T.self, from: await send(method, segments, query: query, body: body))
     }
     private func send(_ method: String, _ segments: [String], query: [URLQueryItem] = [], body: Data? = nil) async throws -> Data {
-        let request = try makeRequest(method, segments, query: query, body: body)
-        let (data, response) = try await session.data(for: request)
+        let request = try await makeRequest(method, segments, query: query, body: body)
+        let (data, response) = try await session.data(for: request, delegate: KeepsRequestDelegate.sameOrigin)
         return try checkedData(data, response)
     }
-    private func makeRequest(_ method: String, _ segments: [String], query: [URLQueryItem] = [], body: Data? = nil) throws -> URLRequest {
+    private func endpoint(_ segments: [String], query: [URLQueryItem] = []) throws -> URL {
         guard ["http", "https"].contains(configuration.baseURL.scheme?.lowercased() ?? ""),
               configuration.baseURL.host != nil, !configuration.libraryID.isEmpty,
               var url = URLComponents(url: configuration.baseURL, resolvingAgainstBaseURL: false) else { throw KeepsAPIError.invalidConfiguration }
@@ -365,13 +382,16 @@ public final class KeepsClient: Sendable {
         url.percentEncodedPath = "/" + ([prefix, suffix].filter { !$0.isEmpty }.joined(separator: "/"))
         url.queryItems = query.isEmpty ? nil : query
         guard let endpoint = url.url else { throw KeepsAPIError.invalidConfiguration }
-        var request = URLRequest(url: endpoint)
+        return endpoint
+    }
+    private func makeRequest(_ method: String, _ segments: [String], query: [URLQueryItem] = [], body: Data? = nil) async throws -> URLRequest {
+        var request = URLRequest(url: try endpoint(segments, query: query))
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpMethod = method
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        if let credential = configuration.accessCredential, !credential.isEmpty { request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization") }
+        if let credential = try await configuration.authorization(account: account) { request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization") }
         return request
     }
     private func checkedData(_ data: Data, _ response: URLResponse) throws -> Data {

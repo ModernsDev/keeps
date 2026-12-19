@@ -92,7 +92,7 @@ private struct CullingImageLoader<Content: View>: View {
     @State private var retry = 0
 
     private var identity: String {
-        "\(asset.id)|\(asset.gridPreview?.version ?? "")|\(asset.standard?.version ?? "")|\(configuration?.baseURL.absoluteString ?? "")|\(configuration?.libraryID ?? "")|\(configuration?.accessCredential ?? "")|\(retry)"
+        "\(asset.id)|\(asset.gridPreview?.version ?? "")|\(asset.standard?.version ?? "")|\(configuration?.baseURL.absoluteString ?? "")|\(configuration?.libraryID ?? "")|\(configuration?.cacheIdentity ?? "")|\(retry)"
     }
 
     var body: some View {

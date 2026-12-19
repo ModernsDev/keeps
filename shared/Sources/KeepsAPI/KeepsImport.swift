@@ -66,7 +66,7 @@ public struct KeepsImportFinish: Decodable, Sendable {
     public var error: String?
 }
 
-final class KeepsUploadProgress: NSObject, URLSessionTaskDelegate, Sendable {
+final class KeepsUploadProgress: KeepsRequestDelegate, @unchecked Sendable {
     let progress: @Sendable (Int64) -> Void
     init(_ progress: @escaping @Sendable (Int64) -> Void) { self.progress = progress }
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {

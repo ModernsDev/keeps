@@ -225,9 +225,7 @@ final class LibraryStore: ObservableObject {
         session: URLSession = KeepsClient.apiSession,
         loadSavedSettings: Bool = true,
         preferences: UserDefaults = .standard,
-        persistConfiguration: @escaping (KeepsConfiguration) throws -> Void = { value in
-            try KeepsSettings.save(baseURLString: value.baseURL.absoluteString, libraryID: value.libraryID, accessCredential: value.accessCredential ?? "")
-        }
+        persistConfiguration: @escaping (KeepsConfiguration) throws -> Void = KeepsSettings.save
     ) {
         self.preferences = preferences
         hiddenDirectoryFilterEnabled = preferences.object(forKey: "keeps.hiddenDirectoryFilterEnabled") as? Bool ?? true
@@ -494,17 +492,30 @@ final class LibraryStore: ObservableObject {
     @discardableResult
     func checkConnection(baseURL: String, libraryID: String, accessCredential: String, save: Bool) async -> Bool {
         guard !isOperationBlocking, !isCheckingConnection else { return false }
-        isCheckingConnection = true
+        let base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let library = libraryID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: base), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host != nil, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              !library.isEmpty else {
+            clearConnectionFeedback()
+            connectionError = Self.describe(KeepsAPIError.invalidConfiguration)
+            return false
+        }
+        let credential = accessCredential.trimmingCharacters(in: .whitespacesAndNewlines)
+        return await connect(KeepsConfiguration(baseURL: url, libraryID: library, accessCredential: credential.isEmpty ? nil : credential), save: save)
+    }
+
+    @discardableResult
+    func connect(_ candidate: KeepsConfiguration, save: Bool) async -> Bool {
+        guard !isOperationBlocking, !isCheckingConnection else { return false }
         clearConnectionFeedback()
+        guard !save || !isImportWorkerActive else {
+            connectionError = "正在导入照片，请在导入完成或暂停后再切换资料库。"
+            return false
+        }
+        isCheckingConnection = true
         defer { isCheckingConnection = false }
         do {
-            let base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            let library = libraryID.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let url = URL(string: base), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-                  url.host != nil, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
-                  !library.isEmpty else { throw KeepsAPIError.invalidConfiguration }
-            let credential = accessCredential.trimmingCharacters(in: .whitespacesAndNewlines)
-            let candidate = KeepsConfiguration(baseURL: url, libraryID: library, accessCredential: credential.isEmpty ? nil : credential)
             let candidateClient = KeepsClient(configuration: candidate, session: session)
             _ = try await candidateClient.counts()
             var probe = KeepsAssetQuery()
@@ -512,6 +523,10 @@ final class LibraryStore: ObservableObject {
             _ = try await candidateClient.assets(query: probe)
             try Task.checkCancellation()
             if save {
+                guard !isOperationBlocking, !isImportWorkerActive else {
+                    connectionError = "有操作正在进行，请在完成后再切换资料库。"
+                    return false
+                }
                 try persistConfiguration(candidate)
                 configuration = candidate
                 client = candidateClient

@@ -16,7 +16,7 @@ actor CullingFullSizeCache {
     init(directory: URL = URL.cachesDirectory.appendingPathComponent("KeepsCullingSources")) { root = directory }
 
     nonisolated static func namespace(_ configuration: KeepsConfiguration) -> String {
-        digest([configuration.baseURL.absoluteString, configuration.libraryID, configuration.accessCredential ?? ""])
+        digest([configuration.baseURL.absoluteString, configuration.libraryID, configuration.cacheIdentity])
     }
     private nonisolated static func digest(_ values: [String]) -> String {
         SHA256.hash(data: Data(values.map { "\($0.utf8.count):\($0)" }.joined().utf8)).map { String(format: "%02x", $0) }.joined()

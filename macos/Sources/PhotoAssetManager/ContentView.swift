@@ -782,12 +782,18 @@ struct ServerSettingsView: View {
     @State private var baseURL = ""
     @State private var libraryID = "local-library"
     @State private var credential = ""
+    @State private var showsManual = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Label("Keeps Server", systemImage: "server.rack").font(.title2)
-            Text("连接运行在 NAS 上的 Keeps Server。照片索引、整理和后台任务由该服务管理。")
-                .font(.callout).foregroundStyle(.secondary)
+            Form {
+                KeepsAccountView(configuration: library.configuration, isBusy: library.isCheckingConnection) {
+                    _ = await library.connect($0, save: true)
+                }
+            }
+            .formStyle(.grouped).scrollContentBackground(.hidden).frame(minHeight: 220)
+            DisclosureGroup("手动连接", isExpanded: $showsManual) {
             Form {
                 TextField("NAS Server 地址", text: $baseURL, prompt: Text("http://192.168.0.50:2283"))
                     .accessibilityIdentifier("server-base-url")
@@ -798,8 +804,12 @@ struct ServerSettingsView: View {
             }
             .textFieldStyle(.roundedBorder)
             .disabled(library.isCheckingConnection)
-            Text("使用 Keeps 服务的 HTTP 或 HTTPS 地址。访问令牌保存在系统 Keychain 中。")
-                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("测试连接") { check(save: false) }
+                Button("验证并保存") { check(save: true) }
+            }.disabled(library.isCheckingConnection || baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || libraryID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
             if let message = library.connectionMessage {
                 Label(message, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                     .font(.callout).accessibilityIdentifier("server-connection-success")
@@ -808,12 +818,9 @@ struct ServerSettingsView: View {
                 Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                     .accessibilityIdentifier("server-connection-error")
             }
-            HStack {
-                if library.isCheckingConnection { ProgressView().controlSize(.small); Text("正在验证服务连接…").font(.caption) }
-                Spacer()
-                Button("测试连接") { check(save: false) }
-                Button("验证并保存") { check(save: true) }.keyboardShortcut(.defaultAction)
-            }.disabled(library.isCheckingConnection || baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || libraryID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if library.isCheckingConnection {
+                HStack { ProgressView().controlSize(.small); Text("正在验证服务连接…").font(.caption) }
+            }
         }
         .padding(24).frame(width: 540)
         .onAppear {

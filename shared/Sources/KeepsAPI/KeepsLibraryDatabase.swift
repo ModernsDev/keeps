@@ -34,35 +34,77 @@ public final class KeepsLibraryDatabase {
     // Each owner uses its own connection; this non-Sendable instance never crosses actors.
     private final class Connection {
         var pointer: OpaquePointer?
-        var fileURL: URL?
+        var fileURL: URL
+        init(_ fileURL: URL) { self.fileURL = fileURL }
     }
     private final class Connections: @unchecked Sendable {
         let lock = NSRecursiveLock()
         var live: [Connection] = []
     }
     private static let connections = Connections()
-    private let handle = Connection()
+    private let handle: Connection
     private var connection: OpaquePointer? {
         get { handle.pointer }
         set { handle.pointer = newValue }
     }
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
-    public let fileURL: URL
+    public var fileURL: URL { Self.connections.lock.withLock { handle.fileURL } }
 
     public struct DatabaseError: Error, LocalizedError {
         public let message: String
         public var errorDescription: String? { message }
     }
 
+    private static func catalogURL(_ configuration: KeepsConfiguration, root: URL) throws -> URL {
+        let identity = try JSONEncoder().encode([configuration.baseURL.absoluteString, configuration.libraryID, configuration.cacheIdentity])
+        let key = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+        return root.appendingPathComponent(key + ".sqlite")
+    }
+
+    static func migrate(from old: KeepsConfiguration, to new: KeepsConfiguration, root: URL) throws -> Bool {
+        connections.lock.lock()
+        defer { connections.lock.unlock() }
+        let source = try catalogURL(old, root: root)
+        let target = try catalogURL(new, root: root)
+        let files = FileManager.default
+        guard files.fileExists(atPath: source.path), !files.fileExists(atPath: target.path) else { return false }
+        // 主库先移动：中断后目标已完整可用，遗留的伴随文件只影响可重新生成的副本身份。
+        let suffixes = ["", ".replica", ".installing"]
+        for suffix in ["-wal", "-shm", "-journal"] + suffixes.dropFirst() where files.fileExists(atPath: target.path + suffix) {
+            try files.removeItem(atPath: target.path + suffix)
+        }
+        var moved: [String] = []
+        func restore() throws {
+            for suffix in moved.reversed() {
+                try files.moveItem(atPath: target.path + suffix, toPath: source.path + suffix)
+            }
+            moved = []
+        }
+        do {
+            try withClosedConnections(at: source, reopeningAt: target) {
+                let opened = try openSnapshot(source, flags: SQLITE_OPEN_READWRITE)
+                defer { sqlite3_close(opened) }
+                _ = try snapshotStrings(opened, "PRAGMA wal_checkpoint(TRUNCATE)")
+                _ = try snapshotStrings(opened, "PRAGMA journal_mode=DELETE")
+                for suffix in suffixes where files.fileExists(atPath: source.path + suffix) {
+                    try files.moveItem(atPath: source.path + suffix, toPath: target.path + suffix)
+                    moved.append(suffix)
+                }
+            }
+        } catch {
+            if !moved.isEmpty { try withClosedConnections(at: target, reopeningAt: source, restore) }
+            throw error
+        }
+        return true
+    }
+
     public init(configuration: KeepsConfiguration, rootDirectory: URL? = nil) throws {
         Self.connections.lock.lock()
         defer { Self.connections.lock.unlock() }
         let root = try rootDirectory ?? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true).appendingPathComponent("Keeps/Catalogs", isDirectory: true)
-        let identity = try JSONEncoder().encode([configuration.baseURL.absoluteString, configuration.libraryID, configuration.accessCredential ?? ""])
-        let key = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        fileURL = root.appendingPathComponent(key + ".sqlite")
+        handle = Connection(try Self.catalogURL(configuration, root: root))
         if !FileManager.default.fileExists(atPath: fileURL.path), FileManager.default.fileExists(atPath: fileURL.appendingPathExtension("replica").path) {
             try FileManager.default.removeItem(at: fileURL.appendingPathExtension("replica"))
         }
@@ -92,13 +134,12 @@ public final class KeepsLibraryDatabase {
             connection = nil
             throw error
         }
-        handle.fileURL = fileURL
         Self.connections.live.append(handle)
     }
 
     /// Read an immutable snapshot without copying it into another writable catalog.
     init(snapshotURL: URL) throws {
-        fileURL = snapshotURL
+        handle = Connection(snapshotURL)
         let opened = try Self.openSnapshot(snapshotURL, flags: SQLITE_OPEN_READONLY)
         connection = opened
         do { try Self.validateSnapshot(opened) }
@@ -193,31 +234,41 @@ public final class KeepsLibraryDatabase {
         let file = try FileHandle(forWritingTo: staged)
         try file.synchronize()
         try file.close()
-        let owners = Self.connections.live.filter { $0.fileURL == fileURL }
         try checkpoint()
-        var closeError: Error?
+        try Self.withClosedConnections(at: fileURL, reopeningAt: fileURL) {
+            guard rename(staged.path, fileURL.path) == 0 else {
+                throw DatabaseError(message: "Catalog replacement failed: \(String(cString: strerror(errno)))")
+            }
+        }
+    }
+
+    private static func withClosedConnections(at source: URL, reopeningAt target: URL, _ change: () throws -> Void) throws {
+        let owners = connections.live.filter { $0.fileURL.standardizedFileURL.path == source.standardizedFileURL.path }
+        var changeError: Error?
         for owner in owners {
             let code = sqlite3_close(owner.pointer)
             if code == SQLITE_OK { owner.pointer = nil }
             else {
-                closeError = DatabaseError(message: "Close before replacement (\(code)): \(String(cString: sqlite3_errmsg(owner.pointer)))")
+                changeError = DatabaseError(message: "Close before catalog change (\(code)): \(String(cString: sqlite3_errmsg(owner.pointer)))")
                 break
             }
         }
-        let result = closeError == nil ? rename(staged.path, fileURL.path) : -1
-        let renameError = errno
+        if changeError == nil {
+            do { try change() }
+            catch { changeError = error }
+        }
         var reopenError: Error?
         for owner in owners where owner.pointer == nil {
+            if changeError == nil { owner.fileURL = target }
             do {
-                owner.pointer = try Self.openSnapshot(fileURL, flags: SQLITE_OPEN_READWRITE)
+                owner.pointer = try Self.openSnapshot(owner.fileURL, flags: SQLITE_OPEN_READWRITE)
                 sqlite3_busy_timeout(owner.pointer, 5000)
                 _ = try Self.snapshotStrings(owner.pointer, "PRAGMA foreign_keys=ON")
                 _ = try Self.snapshotStrings(owner.pointer, "PRAGMA journal_mode=WAL")
                 _ = try Self.snapshotStrings(owner.pointer, "PRAGMA journal_size_limit=0")
             } catch { reopenError = reopenError ?? error }
         }
-        if let closeError { throw closeError }
-        if result != 0 { throw DatabaseError(message: "Catalog replacement failed: \(String(cString: strerror(renameError)))") }
+        if let changeError { throw changeError }
         if let reopenError { throw reopenError }
     }
 

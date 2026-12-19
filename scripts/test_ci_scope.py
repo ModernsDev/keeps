@@ -9,9 +9,14 @@ import ci_scope
 
 
 class ScopeTests(unittest.TestCase):
+    def test_cloud_change_only_checks_cloud(self):
+        for path in ('cloud/src/index.js', 'cloud/wrangler.jsonc', 'cloud/package-lock.json'):
+            self.assertEqual(ci_scope.affected([path]),
+                dict(cloud=True, server=False, python=False, shared=False, macos=False, ios=False))
+
     def test_server_change_does_not_release_mac(self):
         self.assertEqual(ci_scope.affected(['server/src/video_trim.rs']),
-            dict(server=True, python=True, shared=False, macos=False, ios=False))
+            dict(cloud=False, server=True, python=True, shared=False, macos=False, ios=False))
 
     def test_shared_change_checks_both_clients(self):
         result = ci_scope.affected(['shared/Sources/KeepsAPI/Models.swift'])
@@ -77,7 +82,7 @@ class ScopeTests(unittest.TestCase):
                  patch.object(ci_scope.subprocess, 'check_output', side_effect=in_repository):
                 ci_scope.main()
             values = dict(line.split('=') for line in output.read_text().splitlines())
-            self.assertEqual(values, dict(server='true', python='true', shared='false', macos='true', ios='false'))
+            self.assertEqual(values, dict(cloud='false', server='true', python='true', shared='false', macos='true', ios='false'))
 
     def test_pr_uses_merge_base(self):
         event = {'pull_request': {'base': {'sha': 'base'}, 'head': {'sha': 'head'}}}

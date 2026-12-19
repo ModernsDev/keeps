@@ -1,5 +1,4 @@
 import Combine
-import CryptoKit
 import Foundation
 import ImageIO
 import KeepsAPI
@@ -118,9 +117,7 @@ struct AICullingResult: Codable {
 
     func configure(_ configuration: KeepsConfiguration) {
         guard !busy else { return }
-        let identity = configuration.baseURL.absoluteString + "|" + configuration.libraryID + "|" + (configuration.accessCredential ?? "")
-        let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
-        let root = storageRoot.appendingPathComponent(key, isDirectory: true)
+        let root = storageRoot.appendingPathComponent(configuration.aiCullingKey, isDirectory: true)
         guard directory != root else { return }
         directory = root
         session = nil; error = nil; loadFailed = false; paused = true

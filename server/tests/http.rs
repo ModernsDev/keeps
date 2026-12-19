@@ -3299,3 +3299,142 @@ async fn playback_streams_ranges_and_revalidates_original() {
         StatusCode::NOT_FOUND
     );
 }
+
+mod api_auth {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, get_current_timestamp};
+    use keeps_server::api::{CloudAuth, router_with_cloud};
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    fn keypair() -> (EncodingKey, Vec<u8>) {
+        let private = Command::new("openssl")
+            .args(["genpkey", "-algorithm", "ED25519", "-outform", "DER"])
+            .output()
+            .unwrap();
+        assert!(private.status.success());
+        let mut export = Command::new("openssl")
+            .args(["pkey", "-inform", "DER", "-pubout", "-outform", "DER"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        export
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&private.stdout)
+            .unwrap();
+        let public = export.wait_with_output().unwrap();
+        assert!(public.status.success());
+        (
+            EncodingKey::from_ed_der(&private.stdout),
+            public.stdout[public.stdout.len() - 32..].to_vec(),
+        )
+    }
+
+    #[test]
+    fn configuration_requires_both_values_and_valid_format() {
+        let (_, public) = keypair();
+        let key = URL_SAFE_NO_PAD.encode(public);
+        assert!(CloudAuth::parse(None, None).unwrap().is_none());
+        assert!(CloudAuth::parse(Some(&key), None).is_err());
+        assert!(CloudAuth::parse(None, Some("cloud")).is_err());
+        for id in ["", " ", "two/parts"] {
+            assert!(CloudAuth::parse(Some(&key), Some(id)).is_err());
+        }
+        for invalid in ["", "invalid!", "c2hvcnQ", &format!("{key}=")] {
+            assert!(CloudAuth::parse(Some(invalid), Some("cloud")).is_err());
+        }
+    }
+
+    async fn status(app: &axum::Router, library: &str, token: &str) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/libraries/{library}/assets"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn bearer_tokens_require_the_configured_key_claims_and_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let (private, public) = keypair();
+        let cloud =
+            CloudAuth::parse(Some(&URL_SAFE_NO_PAD.encode(&public)), Some("cloud")).unwrap();
+        let app = router_with_cloud(state.clone(), cloud);
+        let local = router(state);
+        let now = get_current_timestamp();
+        let claims = json!({"iss":"https://keeps.moderns.dev", "aud":"cloud", "sub":"account",
+                            "iat":now, "exp":now+86400});
+        let sign =
+            |claims: &Value| encode(&Header::new(Algorithm::EdDSA), claims, &private).unwrap();
+        let token = sign(&claims);
+        for server in [&local, &app] {
+            assert_eq!(status(server, "photos", SIGNING_KEY).await, StatusCode::OK);
+        }
+        assert_eq!(
+            status(&local, "photos", &token).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(status(&app, "photos", &token).await, StatusCode::OK);
+        assert_eq!(status(&app, "other", &token).await, StatusCode::NOT_FOUND);
+        let mut recent = claims.clone();
+        recent["exp"] = json!(now - 20);
+        assert_eq!(status(&app, "photos", &sign(&recent)).await, StatusCode::OK);
+        for (field, wrong) in [
+            ("iss", json!("other")),
+            ("aud", json!("other")),
+            ("exp", json!(now - 120)),
+            ("sub", json!(" ")),
+        ] {
+            let mut invalid = claims.clone();
+            invalid[field] = wrong;
+            assert_eq!(
+                status(&app, "photos", &sign(&invalid)).await,
+                StatusCode::UNAUTHORIZED,
+                "{field}"
+            );
+            invalid.as_object_mut().unwrap().remove(field);
+            assert_eq!(
+                status(&app, "photos", &sign(&invalid)).await,
+                StatusCode::UNAUTHORIZED,
+                "missing {field}"
+            );
+        }
+        let unsigned = format!(
+            "{}.{}.",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let hs256 = |key| {
+            encode(
+                &Header::new(Algorithm::HS256),
+                &claims,
+                &EncodingKey::from_secret(key),
+            )
+            .unwrap()
+        };
+        for invalid in [
+            unsigned,
+            hs256(&public),
+            hs256(SIGNING_KEY.as_bytes()),
+            encode(&Header::new(Algorithm::EdDSA), &claims, &keypair().0).unwrap(),
+        ] {
+            assert_eq!(
+                status(&app, "photos", &invalid).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+}
