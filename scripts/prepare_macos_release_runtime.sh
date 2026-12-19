@@ -10,11 +10,11 @@ fetch() {
     printf '%s  %s\n' "$digest" "$destination" | shasum -a 256 --check
 }
 
-CODEX_RELEASE="https://github.com/openai/codex/releases/download/rust-v0.161.0"
+CODEX_RELEASE="https://github.com/openai/codex/releases/download/rust-v0.179.0"
 fetch "$CODEX_RELEASE/codex-aarch64-apple-darwin.tar.gz" \
-    bd83479f3ae21474c407ec2164fbc2a63fa763f7afbbd123fb6a69c5201cfd38 "$RUNTIME_DIR/codex.tar.gz"
+    284f2bc9c57035c21502ccbec64ffee0f3b10f869f84c639b2cfaf636c9bfb60 "$RUNTIME_DIR/codex.tar.gz"
 fetch "$CODEX_RELEASE/codex-code-mode-host-aarch64-apple-darwin.tar.gz" \
-    821224158c51304cb3f19af6f3fa85ca4566d8a12be0787604cf10f070c4c644 "$RUNTIME_DIR/host.tar.gz"
+    46ae079ac2362fe08aa1d9b54fc14e72c90f7986a7933665a67f1b1f963b7839 "$RUNTIME_DIR/host.tar.gz"
 tar -xzf "$RUNTIME_DIR/codex.tar.gz" -C "$RUNTIME_DIR/bin"
 tar -xzf "$RUNTIME_DIR/host.tar.gz" -C "$RUNTIME_DIR/bin"
 mv "$RUNTIME_DIR/bin/codex-aarch64-apple-darwin" "$RUNTIME_DIR/bin/codex"

@@ -50,7 +50,7 @@ def pack(payload, output, version):
     if (payload / "bin/launch-probe").exists():
         raise ValueError("bin/launch-probe is reserved by the package")
     inner = io.BytesIO()
-    with tarfile.open(fileobj=inner, mode="w:gz") as archive:
+    with tarfile.open(fileobj=inner, mode="w:xz") as archive:
         for child in sorted(payload.iterdir()):
             archive.add(child, arcname=child.name, filter=runtime_member)
         add_file(archive, TEMPLATE / "bin/launch-probe", "bin/launch-probe", True)
