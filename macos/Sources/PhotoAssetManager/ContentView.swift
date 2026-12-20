@@ -94,7 +94,7 @@ struct ContentView: View {
         return SmartProxyCache.key([
             String(describing: library.configuration), String(showsAIWorkspace), String(showsCulling),
             SmartProxyCache.window(assets: library.assets, selected: selected.id)
-                .map { "\($0.id)|\($0.standard?.version ?? "")" }.joined(separator: ";")
+                .map { "\($0.id)|\($0.standard?.version ?? "")|\($0.negativeContentHash ?? "")" }.joined(separator: ";")
         ])
     }
 
@@ -331,7 +331,7 @@ struct ContentView: View {
                     .id(asset.id)
             } else if detailMode, let asset = library.selectedAsset {
                 ZoomablePhotoView(asset: asset, configuration: library.configuration)
-                    .id("\(asset.id)|\(asset.standard?.version ?? "")|\(String(describing: library.configuration))")
+                    .id("\(asset.id)|\(asset.standard?.version ?? "")|\(asset.negativeContentHash ?? "")|\(String(describing: library.configuration))")
                     .padding(24)
                     .overlay {
                         if asset.isVideo {

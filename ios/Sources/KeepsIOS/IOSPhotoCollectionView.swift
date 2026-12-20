@@ -570,6 +570,7 @@ private final class PhotoCollectionCell: UICollectionViewCell {
     private let photo = UIImageView()
     private let badge = UIImageView()
     private let videoBadge = UIImageView(image: UIImage(systemName: "play.circle.fill"))
+    private var qualityBadge: UIView?
     private var task: Task<Void, Never>?
     private var standardTask: Task<Void, Never>?
     private var key: String?
@@ -606,11 +607,35 @@ private final class PhotoCollectionCell: UICollectionViewCell {
         super.prepareForReuse()
         cancelRequest()
         entry = nil
+        resetPhoto()
+    }
+
+    private func resetPhoto() {
         photo.image = Self.placeholder
+        qualityBadge?.removeFromSuperview()
+        qualityBadge = nil
+        accessibilityValue = nil
         hasSharpImage = false
         hasBrowseImage = false
         hasStandardImage = false
     }
+
+    private func display(_ frame: KeepsPhotoFrame) {
+        photo.image = UIImage(cgImage: frame.image)
+        accessibilityValue = nil
+        guard loadStandard, entry?.isVideo == false else { return }
+        qualityBadge?.removeFromSuperview()
+        let overlay = UIHostingConfiguration {
+            KeepsPhotoBadge(frame.quality).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+        }.margins(.all, 0).makeContentView()
+        overlay.isUserInteractionEnabled = false
+        overlay.frame = contentView.bounds
+        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        contentView.addSubview(overlay)
+        qualityBadge = overlay
+        accessibilityValue = frame.quality.rawValue
+    }
+
     func cancelRequest() {
         task?.cancel(); task = nil
         standardTask?.cancel(); standardTask = nil
@@ -620,10 +645,7 @@ private final class PhotoCollectionCell: UICollectionViewCell {
                    selecting: Bool, selected: Bool, scale: CGFloat, browsing: Bool, loadStandard: Bool) {
         if self.entry?.id != entry.id || self.entry?.gridPreview?.version != entry.gridPreview?.version || self.entry?.standard?.version != entry.standard?.version || self.configuration != configuration || self.loadStandard != loadStandard {
             cancelRequest()
-            photo.image = Self.placeholder
-            hasSharpImage = false
-            hasBrowseImage = false
-            hasStandardImage = false
+            resetPhoto()
         } else if self.entry?.browseThumbnail?.version != entry.browseThumbnail?.version {
             hasBrowseImage = false
         }
@@ -656,7 +678,7 @@ private final class PhotoCollectionCell: UICollectionViewCell {
         guard let entry, let configuration, bounds.width > 0 else { return }
         guard entry.gridPreview != nil || entry.browseThumbnail != nil else {
             cancelRequest()
-            photo.image = Self.placeholder
+            resetPhoto()
             accessibilityValue = "缩略图尚未生成"
             return
         }
@@ -671,14 +693,13 @@ private final class PhotoCollectionCell: UICollectionViewCell {
         if loadStandard, !lowOnly, let standard = entry.standard {
             standardTask = Task { @MainActor [weak self] in
                 do {
-                    let image = try await PreviewCache.standards.image(assetID: entry.id, preview: standard,
+                    let frame = try await PreviewCache.standards.frame(assetID: entry.id, preview: standard,
                         configuration: configuration, maxPixelSize: pixels)
                     try Task.checkCancellation()
                     guard let self, key == next else { return }
-                    photo.image = UIImage(cgImage: image)
+                    display(frame)
                     hasStandardImage = true
                     hasSharpImage = true
-                    accessibilityValue = nil
                 } catch {
                     guard !Task.isCancelled, let self, key == next else { return }
                     report(error)
@@ -688,13 +709,12 @@ private final class PhotoCollectionCell: UICollectionViewCell {
         task = Task { @MainActor [weak self] in
             if self?.hasBrowseImage == false, self?.hasSharpImage == false, let preview = entry.browseThumbnail {
                 do {
-                    let small = try await PreviewCache.browsing.image(assetID: entry.id, preview: preview,
+                    let small = try await PreviewCache.browsing.frame(assetID: entry.id, preview: preview,
                         configuration: configuration, maxPixelSize: 64, allowDownload: !lowOnly)
                     try Task.checkCancellation()
                     guard let self, key == next, !hasStandardImage else { return }
-                    photo.image = UIImage(cgImage: small)
+                    display(small)
                     hasBrowseImage = true
-                    accessibilityValue = nil
                 } catch {
                     guard !Task.isCancelled else { return }
                     if (error as? URLError)?.code != .fileDoesNotExist { self?.report(error) }
@@ -703,13 +723,12 @@ private final class PhotoCollectionCell: UICollectionViewCell {
             guard !Task.isCancelled, !lowOnly, let preview = entry.gridPreview else { return }
             do {
                 let role: KeepsMediaRole = entry.thumbnail == nil ? .preview : .thumbnail
-                let image = try await PreviewCache.cache(for: role).image(assetID: entry.id, preview: preview,
+                let frame = try await PreviewCache.cache(for: role).frame(assetID: entry.id, preview: preview,
                     configuration: configuration, maxPixelSize: pixels)
                 try Task.checkCancellation()
                 guard let self, key == next, !hasStandardImage else { return }
-                photo.image = UIImage(cgImage: image)
+                display(frame)
                 hasSharpImage = true
-                accessibilityValue = nil
             } catch {
                 guard !Task.isCancelled, let self, key == next else { return }
                 report(error)

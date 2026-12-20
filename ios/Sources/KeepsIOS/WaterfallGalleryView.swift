@@ -37,9 +37,11 @@ struct IOSPreviewImage: View {
     var contentMode: ContentMode = .fit
     var loadStandard = false
     var previewScale: CGFloat = 1
+    var photoViewport: KeepsPhotoViewport?
     var body: some View {
         KeepsPreviewImage(asset: asset, configuration: configuration, contentMode: contentMode,
-                          loadStandard: loadStandard, previewScale: previewScale)
+                          loadStandard: loadStandard, previewScale: previewScale, showsQuality: photoViewport != nil)
+            .environment(photoViewport)
     }
 }
 
@@ -49,6 +51,7 @@ struct IOSPhotoViewer: View {
     @State private var selection: UUID
     @State private var photos: [KeepsAsset] = []
     @State private var controlsVisible = true
+    private let filmstripHeight: CGFloat = 64
     @State private var restoringSelection = false
     @State private var information: KeepsAsset?
     @State private var savingToPhotos = false
@@ -85,6 +88,7 @@ struct IOSPhotoViewer: View {
             TabView(selection: $selection) {
                 ForEach(photos) { asset in
                     IOSZoomablePhoto(asset: asset, configuration: library.configuration,
+                                     bottomInset: controlsVisible ? filmstripHeight : 0,
                                      toggleControls: { withAnimation { controlsVisible.toggle() } },
                                      close: { dismiss() })
                         .tag(asset.id)
@@ -128,10 +132,10 @@ struct IOSPhotoViewer: View {
                                         .accessibilityAddTraits(selection == asset.id ? .isSelected : [])
                                 }
                             }.padding(8)
-                        }.frame(height: 64).scrollIndicators(.hidden).background(.ultraThinMaterial)
+                        }.frame(height: filmstripHeight).scrollIndicators(.hidden).background(.ultraThinMaterial)
                             .onAppear { proxy.scrollTo(selection, anchor: .center) }
                             .onChange(of: selection) { _, id in withAnimation { proxy.scrollTo(id, anchor: .center) } }
-                    }.frame(height: 64)
+                    }.frame(height: filmstripHeight)
                 }
             }
         }

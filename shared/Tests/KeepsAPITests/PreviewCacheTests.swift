@@ -26,6 +26,34 @@ struct PreviewCacheTests {
         return data as Data
     }
 
+    @Test func onlyNativeStandardPixelsCountAsFullSizeAfterLinkRefresh() async throws {
+        let (_, directory, session) = try fixture()
+        defer { try? FileManager.default.removeItem(at: directory); session.invalidateAndCancel() }
+        let cache = PreviewCache(directory: directory, session: session, role: .standard)
+        let data = try png(width: 64, height: 32)
+        CacheProtocol.reset { request in
+            if request.url?.path == "/old" { return (403, Data(#"{"detail":{"code":"preview_token_expired"}}"#.utf8)) }
+            if request.url!.path.hasPrefix("/derivatives/") {
+                return (200, Data(#"{"downloadURL":"https://cache.invalid/new","width":64,"height":32,"version":"v2"}"#.utf8))
+            }
+            return (200, data)
+        }
+        let reduced = try await cache.frame(assetID: id, preview: preview, configuration: configuration, maxPixelSize: 32)
+        #expect(reduced.image.width == preview.width && reduced.image.height == preview.height)
+        #expect(reduced.quality == .highResolutionPreview)
+        let fresh = KeepsPreview(downloadURL: preview.downloadURL, width: 64, height: 32, version: "v2")
+        let full = try await cache.frame(assetID: id, preview: fresh, configuration: configuration, maxPixelSize: 64)
+        #expect(full.image.width == 64 && full.quality == .fullSize)
+        let cached = try await cache.frame(assetID: id, preview: fresh, configuration: configuration, maxPixelSize: 32)
+        #expect(cached.quality == .highResolutionPreview)
+        let thumbnail = try PreviewCache.decode(data, pixels: 64, role: .thumbnail)
+        #expect(thumbnail.quality == .preview)
+        #expect(full.canReplace(reduced))
+        #expect(!reduced.canReplace(full))
+        #expect(!thumbnail.canReplace(reduced))
+        #expect(CacheProtocol.count == 3)
+    }
+
     @Test func browsingImagesReuseServerFileWithoutChangingRecency() async throws {
         let (_, directory, session) = try fixture()
         defer { try? FileManager.default.removeItem(at: directory); session.invalidateAndCancel() }

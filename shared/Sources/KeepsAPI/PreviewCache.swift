@@ -17,7 +17,7 @@ public actor PreviewCache {
     private let directory: URL
     private let limit: Int
     private let session: URLSession
-    private let images = NSCache<NSString, CGImage>()
+    private let images = NSCache<NSString, KeepsPhotoFrame>()
     private struct Entry { var size: Int; var accessed: Date }
     private var entries: [String: Entry] = [:]
     private var prepared = false
@@ -51,19 +51,25 @@ public actor PreviewCache {
     }
 
     public func image(assetID: UUID, preview: KeepsPreview, configuration: KeepsConfiguration, maxPixelSize: Int, allowDownload: Bool = true) async throws -> CGImage {
+        try await frame(assetID: assetID, preview: preview, configuration: configuration,
+                        maxPixelSize: maxPixelSize, allowDownload: allowDownload).image
+    }
+
+    public func frame(assetID: UUID, preview: KeepsPreview, configuration: KeepsConfiguration,
+                      maxPixelSize: Int, allowDownload: Bool = true) async throws -> KeepsPhotoFrame {
         try Task.checkCancellation()
         let key = Self.key(assetID: assetID, preview: preview, configuration: configuration, role: role)
         let pixels = max(1, maxPixelSize)
         let memoryKey = "\(key):\(pixels)" as NSString
-        if let image = images.object(forKey: memoryKey) {
+        if let frame = images.object(forKey: memoryKey) {
             if role != .thumbnail && role != .browse { try touch(key) }
-            return image
+            return frame
         }
         let (data, actualKey) = try await bytes(key: key, assetID: assetID, preview: preview, configuration: configuration, allowDownload: allowDownload)
         try Task.checkCancellation()
-        let image = try Self.decode(data, pixels: pixels)
-        images.setObject(image, forKey: "\(actualKey):\(pixels)" as NSString, cost: image.bytesPerRow * image.height)
-        return image
+        let frame = try Self.decode(data, pixels: pixels, role: role)
+        images.setObject(frame, forKey: "\(actualKey):\(pixels)" as NSString, cost: frame.image.bytesPerRow * frame.image.height)
+        return frame
     }
 
     /// Cache writes validate images before atomic persistence; inventory only needs file metadata.
@@ -196,7 +202,7 @@ public actor PreviewCache {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
         return CGImageSourceGetCount(source) > 0 && CGImageSourceGetStatus(source) == .statusComplete
     }
-    static func decode(_ data: Data, pixels: Int) throws -> CGImage {
+    static func decode(_ data: Data, pixels: Int, role: KeepsMediaRole) throws -> KeepsPhotoFrame {
         try Task.checkCancellation()
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
@@ -205,7 +211,12 @@ public actor PreviewCache {
                 kCGImageSourceThumbnailMaxPixelSize: pixels,
                 kCGImageSourceShouldCacheImmediately: true
               ] as CFDictionary) else { throw URLError(.cannotDecodeContentData) }
-        return image
+        guard role == .standard else { return KeepsPhotoFrame(image: image, quality: .preview) }
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int else { throw URLError(.cannotDecodeContentData) }
+        let native = (image.width == width && image.height == height) || (image.width == height && image.height == width)
+        return KeepsPhotoFrame(image: image, quality: native ? .fullSize : .highResolutionPreview)
     }
 
     private static let migrationLock = NSLock()
