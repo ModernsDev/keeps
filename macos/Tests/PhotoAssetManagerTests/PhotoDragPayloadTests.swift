@@ -70,12 +70,14 @@ import KeepsAPI
 
     @Test func selectAllPaginationBlocksDraggingUntilSelectionFinishes() async throws {
         let store = try await loadedStore(paginated: true)
+        #expect(store.assets.count == 2)
         let id = store.assets[0].id
         let payload = try #require(store.photoDragPayload(for: id))
         store.selectAll()
         #expect(store.isSelectingAll)
         #expect(store.photoDragPayload(for: id) == nil)
         #expect(!store.canMovePhotos(payload, to: "/target"))
+        PhotoDragProtocol.nextPage.release()
         try await waitUntil { !store.isLoading }
         #expect(store.photoDragPayload(for: id)?.assetIDs.count == 5)
         store.query.directory = nil
@@ -125,7 +127,7 @@ import KeepsAPI
         let store = LibraryStore(configuration: KeepsConfiguration(baseURL: URL(string: paginated ? "https://pages.invalid" : "https://all.invalid")!, libraryID: "selection"), session: URLSession(configuration: configuration), loadSavedSettings: false, preferences: UserDefaults(suiteName: UUID().uuidString)!, persistConfiguration: { _ in })
         store.query.directory = "/source"
         store.refresh()
-        try await waitUntil { !store.isLoading }
+        try await waitUntil { paginated ? PhotoDragProtocol.nextPage.isHeld : !store.isLoading }
         try #require(store.lastError == nil)
         return store
     }
@@ -140,6 +142,7 @@ import KeepsAPI
 }
 
 private final class PhotoDragProtocol: URLProtocol, @unchecked Sendable {
+    static let nextPage = DeferredLibraryResponse()
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -155,9 +158,16 @@ private final class PhotoDragProtocol: URLProtocol, @unchecked Sendable {
                 """
             }.joined(separator: ",")
             body = "{\"items\":[\(items)],\"total\":5,\"revision\":1,\"isUpdating\":false" + (paginated && !cursor ? ",\"nextCursor\":\"next\"}" : "}")
+            if paginated && cursor {
+                Self.nextPage.hold { [self] in deliver(body) }
+                return
+            }
         } else if url.path.hasSuffix("/revision") { body = "{\"revision\":1,\"isUpdating\":false}" }
         else { body = "{\"all\":5,\"picked\":0,\"trashed\":0}" }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
+        deliver(body)
+    }
+    private func deliver(_ body: String) {
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }

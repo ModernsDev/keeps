@@ -331,11 +331,7 @@ struct ContentView: View {
                     .id(asset.id)
             } else if detailMode, let asset = library.selectedAsset {
                 ZoomablePhotoView(asset: asset, configuration: library.configuration)
-                    .onChange(of: library.isLoading, initial: true) { _, loading in
-                        guard !loading, library.lastError == nil, library.nextCursor != nil,
-                              library.assets.suffix(KeepsPhotoPrefetch.after).contains(where: { $0.id == asset.id }) else { return }
-                        library.loadMore()
-                    }
+                    .onAppear { library.preparePhoto(asset.id) }
                     .id("\(asset.id)|\(asset.standard?.version ?? "")|\(asset.negativeContentHash ?? "")|\(String(describing: library.configuration))")
                     .padding(24)
                     .overlay {
@@ -375,10 +371,11 @@ struct ContentView: View {
                                         }
                                     }
                                     .id(row.indices.lowerBound)
+                                    .onAppear { library.prepareDirectory(through: row.indices.upperBound - 1) }
                                 }
-                                if library.nextCursor != nil {
+                                if library.query.directory == nil, library.nextCursor != nil {
                                     ProgressView()
-                                        .opacity(library.isLoading && !library.isCheckingRevision ? 1 : 0)
+                                        .opacity(library.showsLoadingProgress ? 1 : 0)
                                         .frame(maxWidth: .infinity)
                                         .padding()
                                         .onAppear { library.setPaginationVisible(true) }
@@ -600,7 +597,7 @@ struct ContentView: View {
             }
             Spacer(minLength: 4)
             if library.isSelectingAll { Text("正在选择全部照片…").foregroundStyle(.secondary) }
-            if (library.isLoading && !library.isCheckingRevision) || library.isMutating { ProgressView().controlSize(.small) }
+            if library.showsLoadingProgress || library.isMutating { ProgressView().controlSize(.small) }
             if !detailMode && !showsInspector {
                 Image(systemName: "photo").font(.system(size: 9)).foregroundStyle(.secondary)
                 Slider(value: $thumbnailSize, in: 130...300).controlSize(.mini).frame(width: 110).help("缩略图大小")

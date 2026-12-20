@@ -40,6 +40,7 @@ final class LibraryStore: ObservableObject {
                 lastAssetFetch = Date()
                 startupError = nil
                 isStartupReady = true
+                loadMoreIfNeeded()
                 setActive(isActive)
                 return
             } catch {
@@ -145,6 +146,9 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var isMutating = false
     @Published private(set) var isCheckingRevision = false
     var hasLoadedResults: Bool { displayedPage != nil }
+    var showsLoadingProgress: Bool {
+        isLoading && !isCheckingRevision && (query.directory == nil || !hasLoadedResults || isSelectingAll || pendingAdvance != nil)
+    }
     var hasCurrentPhotoResults: Bool { displayedPage != nil && displayedQuery == effectiveQuery && !movedResultsNeedRefresh }
     @Published private(set) var configuration: KeepsConfiguration?
     @Published var lastError: String?
@@ -155,6 +159,8 @@ final class LibraryStore: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var loadGeneration = 0
     private var paginationVisible = false
+    private var browsingTargetCount = 0
+    @Published private var pendingAdvance: (from: UUID, extending: Bool)?
     private var rootRequestGeneration = 0
     private static let navigationLogger = Logger(subsystem: "local.keeps", category: "navigation")
     let preferences: UserDefaults
@@ -200,6 +206,7 @@ final class LibraryStore: ObservableObject {
     private var directoryPrefetchTask: Task<Void, Never>?
     private var directoryPrefetchQuery: KeepsAssetQuery?
     private var directoryPrefetchRevision: Int64?
+    private var directoryPrefetchCount = 0
     private var lastAssetFetch = Date.distantPast
     private var lastNavigationFetch = Date.distantPast
     private var lastCountsFetch = Date.distantPast
@@ -352,6 +359,7 @@ final class LibraryStore: ObservableObject {
         loadGeneration += 1
         isLoading = false
         paginationVisible = false
+        browsingTargetCount = 0
         deselectAll()
         assets = []; total = 0; nextCursor = nil; lastError = nil
     }
@@ -464,6 +472,7 @@ final class LibraryStore: ObservableObject {
     func pauseLibraryForDirectoryOperation() {
         cancelDirectoryPrefetch()
         isSelectingAll = false
+        pendingAdvance = nil
         loadTask?.cancel()
         loadGeneration += 1
         rootRequestGeneration += 1
@@ -579,6 +588,18 @@ final class LibraryStore: ObservableObject {
             selectionAnchor = assets.first?.id
             selectionFocus = assets.last?.id
         }
+        guard let pendingAdvance else { return }
+        guard let index = assets.firstIndex(where: { $0.id == pendingAdvance.from }) else {
+            self.pendingAdvance = nil
+            return
+        }
+        if index + 1 < assets.count {
+            select(assets[index + 1].id, range: pendingAdvance.extending)
+        }
+    }
+
+    private var preparesEntireDirectory: Bool {
+        query.directory != nil && total < 10_000
     }
 
     private func cancelDirectoryPrefetch() {
@@ -586,21 +607,32 @@ final class LibraryStore: ObservableObject {
         directoryPrefetchTask = nil
         directoryPrefetchQuery = nil
         directoryPrefetchRevision = nil
+        directoryPrefetchCount = 0
     }
 
     private func startDirectoryPrefetch(_ page: KeepsAssetPage) {
         let requested = effectiveQuery
-        guard let configuration, requested.directory != nil, page.total < 10_000 else {
+        guard let configuration, preparesEntireDirectory else {
             cancelDirectoryPrefetch()
             return
         }
-        guard directoryPrefetchQuery != requested || directoryPrefetchRevision != page.revision else { return }
-        cancelDirectoryPrefetch()
-        directoryPrefetchQuery = requested
-        directoryPrefetchRevision = page.revision
+        if directoryPrefetchQuery != requested || directoryPrefetchRevision != page.revision {
+            cancelDirectoryPrefetch()
+            directoryPrefetchQuery = requested
+            directoryPrefetchRevision = page.revision
+        }
+        guard directoryPrefetchTask == nil, directoryPrefetchCount < assets.count else { return }
         directoryPrefetchTask = Task(priority: .background) {
+            defer { if !Task.isCancelled { directoryPrefetchTask = nil } }
             do {
-                try await ThumbnailPrefetch.shared.runDirectory(configuration: configuration, query: requested, firstPage: page)
+                while directoryPrefetchCount < assets.count {
+                    try Task.checkCancellation()
+                    let end = assets.count
+                    try await ThumbnailPrefetch.shared.runDirectory(
+                        configuration: configuration, assets: assets[directoryPrefetchCount..<end])
+                    try Task.checkCancellation()
+                    directoryPrefetchCount = end
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 Self.navigationLogger.error("Directory thumbnail prefetch failed: \(String(reflecting: error), privacy: .public)")
@@ -649,6 +681,7 @@ final class LibraryStore: ObservableObject {
                     while combined.items.count < targetCount, let cursor = combined.nextCursor {
                         nextQuery.cursor = cursor
                         let next = try await client.assets(query: nextQuery)
+                        guard next.nextCursor != cursor else { throw KeepsAPIError.invalidResponse }
                         guard next.revision == combined.revision else {
                             throw NSError(domain: "Keeps.LibraryRefresh", code: 1,
                                 userInfo: [NSLocalizedDescriptionKey: "图库在分页刷新期间发生变化，请重试。"])
@@ -678,6 +711,19 @@ final class LibraryStore: ObservableObject {
         if visible { loadMoreIfNeeded() }
     }
 
+    func prepareDirectory(through index: Int) {
+        guard query.directory != nil, !preparesEntireDirectory else { return }
+        browsingTargetCount = max(browsingTargetCount, index + 1 + query.limit)
+        loadMoreIfNeeded()
+    }
+
+    func preparePhoto(_ id: UUID) {
+        guard let index = assets.firstIndex(where: { $0.id == id }) else { return }
+        let ahead = query.directory == nil ? KeepsPhotoPrefetch.after : query.limit
+        browsingTargetCount = max(browsingTargetCount, index + 1 + ahead)
+        loadMoreIfNeeded()
+    }
+
     private func refreshCounts(client: KeepsClient, showHidden: Bool, force: Bool) {
         guard force || counts == nil || countsShowHidden != showHidden || Date().timeIntervalSince(lastCountsFetch) >= 60 else { return }
         if countsTask != nil, !force, requestedCountsShowHidden == showHidden { return }
@@ -701,7 +747,9 @@ final class LibraryStore: ObservableObject {
     }
 
     private func loadMoreIfNeeded() {
-        guard paginationVisible || isSelectingAll, lastError == nil else { return }
+        guard lastError == nil, nextCursor != nil, !isMutating,
+              paginationVisible || isSelectingAll || preparesEntireDirectory ||
+              assets.count < browsingTargetCount || pendingAdvance != nil else { return }
         loadMore()
     }
 
@@ -709,7 +757,10 @@ final class LibraryStore: ObservableObject {
         guard generation == loadGeneration else { return }
         isLoading = false
         isCheckingRevision = false
-        if nextCursor == nil || lastError != nil { isSelectingAll = false }
+        if nextCursor == nil || lastError != nil {
+            isSelectingAll = false
+            pendingAdvance = nil
+        }
         loadMoreIfNeeded()
     }
 
@@ -717,9 +768,8 @@ final class LibraryStore: ObservableObject {
         guard !isOperationBlocking, !movedResultsNeedRefresh else { return }
         guard let client, let cursor = nextCursor, !isLoading, displayedQuery == effectiveQuery else { return }
         let generation = loadGeneration
-        var requestedQuery = query
+        var requestedQuery = effectiveQuery
         requestedQuery.cursor = cursor
-        requestedQuery.showHidden = !hiddenDirectoryFilterEnabled
         isLoading = true
         lastError = nil
         loadTask = Task {
@@ -728,6 +778,7 @@ final class LibraryStore: ObservableObject {
                 let page = try await client.assets(query: requestedQuery)
                 try Task.checkCancellation()
                 guard generation == loadGeneration else { return }
+                guard page.nextCursor != cursor else { throw KeepsAPIError.invalidResponse }
                 guard let current = displayedPage, current.revision == page.revision else {
                     isLoading = false
                     refresh(force: true)
@@ -747,6 +798,7 @@ final class LibraryStore: ObservableObject {
     func select(_ id: UUID, extending: Bool = false, range: Bool = false) {
         guard !isOperationBlocking,
               let target = assets.firstIndex(where: { $0.id == id }) else { return }
+        pendingAdvance = nil
         isSelectingAll = false
         if range, let anchor = selectionAnchor,
            let start = assets.firstIndex(where: { $0.id == anchor }) {
@@ -766,12 +818,18 @@ final class LibraryStore: ObservableObject {
         let focus = selectionFocus.flatMap { id in assets.firstIndex { $0.id == id } }
         let selected = assets.firstIndex { selectedIDs.contains($0.id) }
         let index = focus ?? selected
+        if offset == 1, let index, index == assets.count - 1, nextCursor != nil, lastError == nil {
+            pendingAdvance = (assets[index].id, extending)
+            loadMoreIfNeeded()
+            return
+        }
         let target = index.map { min(max($0 + offset, 0), assets.count - 1) } ?? (offset < 0 ? assets.count - 1 : 0)
         select(assets[target].id, range: extending)
     }
 
     func selectAll() {
         guard !isOperationBlocking, client != nil, displayedQuery == effectiveQuery else { return }
+        pendingAdvance = nil
         isSelectingAll = isLoading || nextCursor != nil
         selectedIDs = Set(assets.map(\.id))
         selectionAnchor = assets.first?.id
@@ -781,6 +839,7 @@ final class LibraryStore: ObservableObject {
 
     func deselectAll() {
         guard !isOperationBlocking else { return }
+        pendingAdvance = nil
         isSelectingAll = false
         selectedIDs = []
         selectionAnchor = nil
@@ -801,6 +860,7 @@ final class LibraryStore: ObservableObject {
 
     private func mutatePhotos(_ ids: Set<UUID>, restoring: Bool = false, tagTitle: String? = nil, _ mutation: @escaping @Sendable (KeepsClient, UUID) async throws -> KeepsAsset) {
         guard !isOperationBlocking, !isSelectingAll, let client, !isMutating, !ids.isEmpty else { return }
+        pendingAdvance = nil
         loadTask?.cancel()
         loadGeneration += 1
         isLoading = false

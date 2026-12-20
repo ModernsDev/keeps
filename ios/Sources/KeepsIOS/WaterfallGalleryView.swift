@@ -153,8 +153,8 @@ struct IOSPhotoViewer: View {
             }
         }
         .task(id: [selection, photos.first?.id, photos.last?.id]) {
-            let start = photos.prefix(KeepsPhotoPrefetch.before)
-            let end = photos.suffix(KeepsPhotoPrefetch.after)
+            let start = photos.prefix(KeepsPhotoPrefetch.before + 1)
+            let end = photos.suffix(KeepsPhotoPrefetch.after + 1)
             let olderEdge = library.showingTrash ? end : start
             let newerEdge = library.showingTrash ? start : end
             if olderEdge.contains(where: { $0.id == selection }), library.canLoadMore {

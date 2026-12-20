@@ -545,13 +545,12 @@ import KeepsAPI
         #expect(LibraryStubProtocol.treeRequests.count(for: "revision-poll") == 3)
     }
 
-    @Test func returningToDirectoryRestoresAllLoadedPagesWithoutAssetOrCountRequests() async throws {
+    @Test func directoryContinuesInOrderAndRestoresTheListWithoutMoreRequests() async throws {
         let store = LibraryStore(configuration: KeepsConfiguration(baseURL: URL(string: "https://cache-pages.invalid")!, libraryID: "test"), session: stubSession(), loadSavedSettings: false, preferences: UserDefaults(suiteName: UUID().uuidString)!)
         store.showLibrary(directory: "A")
         try await waitUntil { !store.isLoading }
-        store.loadMore()
-        try await waitUntil { !store.isLoading }
         #expect(store.assets.count == 2)
+        #expect(LibraryStubProtocol.treeRequests.count(for: "cache-assets") == 2)
         store.showLibrary(directory: "B")
         try await waitUntil { !store.isLoading }
         let requests = LibraryStubProtocol.treeRequests.count(for: "cache-assets")
@@ -565,6 +564,49 @@ import KeepsAPI
         try await waitUntil { !store.isLoading }
         #expect(store.assets.count == 2)
         #expect(LibraryStubProtocol.treeRequests.count(for: "cache-assets") == requests + 2)
+    }
+
+    @Test func nextPhotoAtSlowDirectoryBoundaryAdvancesOnceWithoutSkippingOrRepeating() async throws {
+        let store = LibraryStore(configuration: KeepsConfiguration(baseURL: URL(string: "https://sequential.invalid")!, libraryID: "test"), session: stubSession(), loadSavedSettings: false, preferences: UserDefaults(suiteName: UUID().uuidString)!)
+        store.showLibrary(directory: "A")
+        try await waitUntil { LibraryStubProtocol.treeRequests.count(for: "sequential-next") == 1 }
+        let first = try #require(store.assets.first)
+        #expect(!store.showsLoadingProgress)
+        store.select(first.id)
+        store.selectAdjacent(1)
+        #expect(store.showsLoadingProgress)
+        #expect(store.selectedAsset?.id == first.id)
+        LibraryStubProtocol.slowDirectory.release()
+        try await waitUntil { !store.isLoading }
+        #expect(store.assets.map { $0.id.uuidString.suffix(1) } == ["1", "2", "3"])
+        #expect(store.selectedAsset?.id == store.assets[1].id)
+        #expect(store.nextCursor == nil)
+        #expect(LibraryStubProtocol.treeRequests.count(for: "sequential-next") == 1)
+        #expect(store.lastError == nil)
+    }
+
+    @Test func largeDirectoryStaysAheadOfTheGridAndSinglePhotoWithoutLoadingEverything() async throws {
+        let store = LibraryStore(configuration: KeepsConfiguration(baseURL: URL(string: "https://large-directory.invalid")!, libraryID: "test"), session: stubSession(), loadSavedSettings: false, preferences: UserDefaults(suiteName: UUID().uuidString)!)
+        store.showLibrary(directory: "A")
+        try await waitUntil { !store.isLoading }
+        #expect(store.assets.count == 100)
+        store.prepareDirectory(through: 15)
+        store.prepareDirectory(through: 55)
+        try await waitUntil { !store.isLoading }
+        #expect(store.assets.count == 200)
+        let selected = try #require(store.assets.last)
+        store.select(selected.id)
+        store.preparePhoto(selected.id)
+        try await waitUntil { !store.isLoading }
+        #expect(store.assets.count == 300)
+        #expect(store.selectedAsset?.id == selected.id)
+        #expect(store.nextCursor == "300")
+        store.select(try #require(store.assets.last).id)
+        store.selectAdjacent(1)
+        store.select(selected.id)
+        try await waitUntil { !store.isLoading }
+        #expect(store.assets.count == 400)
+        #expect(store.selectedAsset?.id == selected.id)
     }
 
     @Test func preciseCommitsThrottleDuringUpdatesAndCompletionRefreshesWithoutAnotherVersion() async throws {
@@ -670,7 +712,8 @@ private final class RequestCounts: @unchecked Sendable {
 }
 
 private final class LibraryStubProtocol: URLProtocol, @unchecked Sendable {
-    static let slowCounts = DeferredCountsResponse()
+    static let slowCounts = DeferredLibraryResponse()
+    static let slowDirectory = DeferredLibraryResponse()
     static let treeRequests = RequestCounts()
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -766,6 +809,28 @@ private final class LibraryStubProtocol: URLProtocol, @unchecked Sendable {
         let first = Self.asset("00000000-0000-0000-0000-000000000001")
         let second = Self.asset("00000000-0000-0000-0000-000000000002")
         let path = request.url!.path
+        if path.hasSuffix("/assets"), request.url?.host == "sequential.invalid" {
+            let cursor = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "cursor" }?.value
+            if cursor == "next" {
+                Self.slowDirectory.hold { [self] in
+                    deliver(body: "{\"items\":[\(first),\(second)],\"total\":3,\"nextCursor\":\"last\",\"revision\":1,\"isUpdating\":false}", status: 200)
+                }
+                Self.treeRequests.record("sequential-next")
+            } else if cursor == "last" {
+                let third = Self.asset("00000000-0000-0000-0000-000000000003")
+                deliver(body: "{\"items\":[\(third)],\"total\":3,\"revision\":1,\"isUpdating\":false}", status: 200)
+            } else {
+                deliver(body: "{\"items\":[\(first)],\"total\":3,\"nextCursor\":\"next\",\"revision\":1,\"isUpdating\":false}", status: 200)
+            }
+            return
+        }
+        if path.hasSuffix("/assets"), request.url?.host == "large-directory.invalid" {
+            let cursor = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "cursor" }?.value
+            let start = cursor.flatMap(Int.init) ?? 0
+            let items = (start..<(start + 100)).map { Self.asset(String(format: "00000000-0000-0000-0000-%012d", $0)) }
+            deliver(body: "{\"items\":[\(items.joined(separator: ","))],\"total\":10000,\"nextCursor\":\"\(start + 100)\",\"revision\":1,\"isUpdating\":false}", status: 200)
+            return
+        }
         let body: String
         let status = request.url?.host == "unauthorized.invalid" || (request.url?.host == "sources-unavailable.invalid" && path.hasSuffix("/navigation")) ? 401 : 200
         if status == 401 { body = "access denied" }
@@ -824,9 +889,10 @@ private final class LibraryStubProtocol: URLProtocol, @unchecked Sendable {
     }
 }
 
-private final class DeferredCountsResponse: @unchecked Sendable {
+final class DeferredLibraryResponse: @unchecked Sendable {
     private let lock = NSLock()
     private var response: (@Sendable () -> Void)?
+    var isHeld: Bool { lock.withLock { response != nil } }
     func hold(_ response: @escaping @Sendable () -> Void) {
         lock.lock(); defer { lock.unlock() }
         self.response = response
