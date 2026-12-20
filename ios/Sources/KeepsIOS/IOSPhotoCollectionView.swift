@@ -364,14 +364,14 @@ final class PhotoCollectionController: UIViewController, UICollectionViewDelegat
         }
     }
     private func updateDates() {
-        updateStandardBuffer()
-        let visible = collection.indexPathsForVisibleItems.filter { $0.item < entries.count }.sorted()
-        changeVisibleIDs(Set(visible.map { entry(at: $0.item).id }))
+        let visible = layout.indices(in: collection.bounds)
+        updateStandardBuffer(visible: visible)
+        changeVisibleIDs(Set(visible.map { entry(at: $0).id }))
         guard let first = visible.first, let last = visible.last else { return }
-        let start = layout.title(at: first.item) ?? String(entry(at: first.item).date.prefix(10))
-        let end = layout.title(at: last.item) ?? String(entry(at: last.item).date.prefix(10))
+        let start = layout.title(at: first) ?? String(entry(at: first).date.prefix(10))
+        let end = layout.title(at: last) ?? String(entry(at: last).date.prefix(10))
         let next = start == end ? start : "\(start) – \(end)"
-        dateBubble.text = showingTrash ? start : String(entry(at: first.item).date.prefix(7))
+        dateBubble.text = showingTrash ? start : String(entry(at: first).date.prefix(7))
         rail.accessibilityValue = next
         updateRail()
         guard dates != next else { return }
@@ -381,8 +381,7 @@ final class PhotoCollectionController: UIViewController, UICollectionViewDelegat
             changeDates(next)
         }
     }
-    private func updateStandardBuffer() {
-        let visible = collection.indexPathsForVisibleItems.map(\.item).sorted()
+    private func updateStandardBuffer(visible: [Int]) {
         guard density == .single, !fastScrolling, !scrubbing, let configuration,
               let first = visible.first, let last = visible.last else {
             standardBufferTask?.cancel()
@@ -675,7 +674,7 @@ private final class PhotoCollectionCell: UICollectionViewCell {
     @objc private func retryImage() -> Bool { cancelRequest(); hasSharpImage = false; loadImage(); return true }
     private func loadImage() {
         guard let entry, let configuration, bounds.width > 0 else { return }
-        guard entry.gridPreview != nil || entry.browseThumbnail != nil else {
+        guard entry.gridPreview != nil || entry.browseThumbnail != nil || (loadStandard && entry.standard != nil) else {
             cancelRequest()
             resetPhoto()
             accessibilityValue = "缩略图尚未生成"
