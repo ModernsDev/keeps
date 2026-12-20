@@ -30,16 +30,10 @@ actor SmartProxyCache {
             .map { String(format: "%02x", $0) }.joined()
     }
 
-    nonisolated static func window(assets: [KeepsAsset], selected: UUID, radius: Int = 3) -> [KeepsAsset] {
+    nonisolated static func window(assets: [KeepsAsset], selected: UUID) -> [KeepsAsset] {
         guard let index = assets.firstIndex(where: { $0.id == selected }) else { return [] }
-        var indices = [index]
-        if radius > 0 {
-            for distance in 1...radius {
-                if index + distance < assets.count { indices.append(index + distance) }
-                if index >= distance { indices.append(index - distance) }
-            }
-        }
-        return indices.map { assets[$0] }.filter { !$0.isVideo && !$0.trashed }
+        return KeepsPhotoPrefetch.window(around: index, in: assets.indices)
+            .map { assets[$0] }.filter { !$0.isVideo && !$0.trashed }
     }
 
     private func directory(_ configuration: KeepsConfiguration) throws -> URL {

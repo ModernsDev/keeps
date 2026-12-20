@@ -389,8 +389,7 @@ final class PhotoCollectionController: UIViewController, UICollectionViewDelegat
             standardBufferKeys = []
             return
         }
-        let buffer = [last + 1, first - 1, last + 2, first - 2]
-            .filter { entries.indices.contains($0) }.map { entry(at: $0) }
+        let buffer = KeepsPhotoPrefetch.neighbors(of: first...last, in: entries.indices).map { entry(at: $0) }
         let keys = buffer.map { "\($0.id):\($0.standard?.version ?? "")" }
         guard keys != standardBufferKeys else { return }
         standardBufferTask?.cancel()

@@ -331,6 +331,11 @@ struct ContentView: View {
                     .id(asset.id)
             } else if detailMode, let asset = library.selectedAsset {
                 ZoomablePhotoView(asset: asset, configuration: library.configuration)
+                    .onChange(of: library.isLoading, initial: true) { _, loading in
+                        guard !loading, library.lastError == nil, library.nextCursor != nil,
+                              library.assets.suffix(KeepsPhotoPrefetch.after).contains(where: { $0.id == asset.id }) else { return }
+                        library.loadMore()
+                    }
                     .id("\(asset.id)|\(asset.standard?.version ?? "")|\(asset.negativeContentHash ?? "")|\(String(describing: library.configuration))")
                     .padding(24)
                     .overlay {

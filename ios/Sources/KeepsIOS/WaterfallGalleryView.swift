@@ -68,10 +68,7 @@ struct IOSPhotoViewer: View {
 
     private var previewBuffer: [KeepsAsset] {
         guard let index = photos.firstIndex(where: { $0.id == selection }) else { return [initialAsset] }
-        return [0, 1, -1, 2, -2].compactMap { offset in
-            let candidate = index + offset
-            return photos.indices.contains(candidate) ? photos[candidate] : nil
-        }
+        return KeepsPhotoPrefetch.window(around: index, in: photos.indices).map { photos[$0] }
     }
 
     private var previewBufferIdentity: String {
@@ -155,9 +152,11 @@ struct IOSPhotoViewer: View {
                 }
             }
         }
-        .task(id: selection) {
-            let olderEdge = library.showingTrash ? photos.suffix(3) : photos.prefix(3)
-            let newerEdge = library.showingTrash ? photos.prefix(3) : photos.suffix(3)
+        .task(id: [selection, photos.first?.id, photos.last?.id]) {
+            let start = photos.prefix(KeepsPhotoPrefetch.before)
+            let end = photos.suffix(KeepsPhotoPrefetch.after)
+            let olderEdge = library.showingTrash ? end : start
+            let newerEdge = library.showingTrash ? start : end
             if olderEdge.contains(where: { $0.id == selection }), library.canLoadMore {
                 await library.loadMore()
             } else if newerEdge.contains(where: { $0.id == selection }), library.canLoadNewer {
