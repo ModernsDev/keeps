@@ -20,6 +20,26 @@ public enum KeepsGalleryStyle: String, CaseIterable, Sendable {
     case square, aspectRatio
 }
 
+public enum KeepsPhotoPrefetch {
+    public static let before = 3
+    public static let after = 5
+
+    public static func window(around index: Int, in indices: Range<Int>) -> [Int] {
+        [index] + neighbors(of: index...index, in: indices)
+    }
+
+    public static func neighbors(of visible: ClosedRange<Int>, in indices: Range<Int>) -> [Int] {
+        var result: [Int] = []
+        for distance in 1...max(before, after) {
+            let next = visible.upperBound + distance
+            let previous = visible.lowerBound - distance
+            if distance <= after, indices.contains(next) { result.append(next) }
+            if distance <= before, indices.contains(previous) { result.append(previous) }
+        }
+        return result
+    }
+}
+
 public enum KeepsPhotoGrid {
     public struct Row {
         public let indices: Range<Int>

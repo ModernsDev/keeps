@@ -5,7 +5,8 @@ import SwiftUI
 struct ZoomablePhotoView: View {
     let asset: KeepsAsset
     let configuration: KeepsConfiguration?
-    @State private var image: CGImage?
+    @State private var photo: KeepsPhotoFrame?
+    @State private var exposurePreview: CGImage?
     @State private var error: String?
     @State private var retry = 0
     @EnvironmentObject private var geometryTasks: GeometryTaskStore
@@ -14,17 +15,23 @@ struct ZoomablePhotoView: View {
     @State private var exposureEV = 0.0
     @State private var editingExposure = false
     @State private var needsOriginal = false
-    @State private var original: CGImage?
+
+    private var displayedPhoto: KeepsPhotoFrame? {
+        guard editingExposure else { return photo }
+        guard let image = exposurePreview ?? photo?.image else { return nil }
+        return KeepsPhotoFrame(image: image, quality: .preview)
+    }
 
     var body: some View {
         ZStack {
-            KeepsPreviewImage(asset: asset, configuration: configuration)
-                .aspectRatio(JustifiedAssetGridLayout.aspectRatio(asset.gridPreview), contentMode: .fit)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if let image {
-                PhotoCanvas(image: editingExposure ? image : (original ?? image),
+            if let displayedPhoto {
+                PhotoCanvas(photo: displayedPhoto,
                     fullLongEdge: asset.standard.map { CGFloat(max($0.width, $0.height)) },
                     needsOriginal: { if !editingExposure { needsOriginal = true } })
+            } else {
+                KeepsPreviewImage(asset: asset, configuration: configuration, showsQuality: true)
+                    .aspectRatio(JustifiedAssetGridLayout.aspectRatio(asset.gridPreview), contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -55,54 +62,50 @@ struct ZoomablePhotoView: View {
                 }.padding(12).background(WorkspaceStyle.panel)
             }
         }
-        .overlay(alignment: .bottom) {
+        .overlay(alignment: .top) {
             if let error {
                 VStack {
                     Button("重新载入清晰图像") { retry += 1 }
                     Text(error).font(.caption2).lineLimit(3).textSelection(.enabled)
-                }.padding(8).background(.regularMaterial)
+                }.padding(8).background(.regularMaterial).padding(.top, 44)
             }
         }
         .help("双击切换适应窗口与 1:1；滚轮缩放；按住鼠标左键拖动")
-        .task(id: "\(retry)|\(editingExposure)") {
+        .task(id: "\(retry)|\(editingExposure)|\(needsOriginal)") {
             guard let configuration, !asset.isVideo, !editingExposure else { return }
             error = nil
+            guard photo == nil || (needsOriginal && photo?.quality != .fullSize) else { return }
             do {
-                let loaded = try await SmartProxyCache.shared.display(asset: asset, configuration: configuration)
+                let loaded: KeepsPhotoFrame
+                if needsOriginal {
+                    let source = try await SmartProxyCache.shared.standard(asset: asset, configuration: configuration)
+                    let full = try await CullingFullSizeCache.shared.decode(url: source, maxPixelSize: nil)
+                    loaded = KeepsPhotoFrame(image: full, quality: .fullSize)
+                } else {
+                    let proxy = try await SmartProxyCache.shared.display(asset: asset, configuration: configuration)
+                    loaded = KeepsPhotoFrame(image: proxy, quality: .highResolutionPreview)
+                }
                 try Task.checkCancellation()
-                image = loaded
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.error = String(reflecting: error)
-            }
-        }
-        .task(id: needsOriginal) {
-            guard needsOriginal, !editingExposure, let configuration else { return }
-            do {
-                let source = try await SmartProxyCache.shared.standard(asset: asset, configuration: configuration)
-                let full = try await CullingFullSizeCache.shared.decode(url: source, maxPixelSize: nil)
-                try Task.checkCancellation()
-                original = full
+                photo = loaded
             } catch {
                 guard !Task.isCancelled else { return }
                 self.error = String(reflecting: error)
             }
         }
         .task(id: "\(editingExposure)|\(retry)") {
-            error = nil
+            exposurePreview = nil
             exposureEV = 0
             exposureSession = nil
             exposureProxy = nil
-            guard let configuration else { return }
+            guard editingExposure, let configuration else { return }
+            error = nil
             do {
-                if editingExposure {
-                    let session = try await geometryTasks.prepareExposure(assetID: asset.id)
-                    let proxy = try await SmartProxyCache.shared.proxy(source: session.sourceURL,
-                        identity: session.sourceID, configuration: configuration)
-                    try Task.checkCancellation()
-                    exposureProxy = proxy
-                    exposureSession = session
-                }
+                let session = try await geometryTasks.prepareExposure(assetID: asset.id)
+                let proxy = try await SmartProxyCache.shared.proxy(source: session.sourceURL,
+                    identity: session.sourceID, configuration: configuration)
+                try Task.checkCancellation()
+                exposureProxy = proxy
+                exposureSession = session
             } catch {
                 guard !Task.isCancelled else { return }
                 self.error = error.localizedDescription + "\n" + String(reflecting: error)
@@ -114,7 +117,7 @@ struct ZoomablePhotoView: View {
                 try await Task.sleep(for: .milliseconds(40))
                 let preview = try await SmartProxyCache.shared.render(proxy: exposureProxy, exposureEV: exposureEV)
                 try Task.checkCancellation()
-                image = preview
+                exposurePreview = preview
             } catch {
                 guard !Task.isCancelled else { return }
                 self.error = String(reflecting: error)
@@ -124,20 +127,22 @@ struct ZoomablePhotoView: View {
 }
 
 private struct PhotoCanvas: NSViewRepresentable {
-    let image: CGImage
+    let photo: KeepsPhotoFrame
     let fullLongEdge: CGFloat?
     let needsOriginal: () -> Void
     func makeNSView(context: Context) -> PhotoCanvasView {
-        PhotoCanvasView(image: image, fullLongEdge: fullLongEdge)
+        PhotoCanvasView(image: photo.image, fullLongEdge: fullLongEdge, quality: photo.quality)
     }
     func updateNSView(_ view: PhotoCanvasView, context: Context) {
         view.needsOriginal = needsOriginal
-        view.update(image: image, preserveViewport: true)
+        view.update(image: photo.image, quality: photo.quality, preserveViewport: true)
     }
 }
 
 final class PhotoCanvasView: NSView {
     private var image: CGImage
+    private(set) var quality: KeepsPhotoQuality?
+    private var badge: NSImage?
     private let fullLongEdge: CGFloat?
     var needsOriginal: (() -> Void)?
     // 服务端宽高是应用方向标记前的编码尺寸，只有长边可靠；比例必须取自已转正的图像。
@@ -151,10 +156,12 @@ final class PhotoCanvasView: NSView {
     private var fitsWindow = true
     override var isFlipped: Bool { true }
 
-    init(image: CGImage, fullLongEdge: CGFloat? = nil) {
+    init(image: CGImage, fullLongEdge: CGFloat? = nil, quality: KeepsPhotoQuality? = nil) {
         self.image = image
+        self.quality = quality
         self.fullLongEdge = fullLongEdge
         super.init(frame: .zero)
+        updateBadge()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -169,14 +176,31 @@ final class PhotoCanvasView: NSView {
                       width: size.width, height: size.height)
     }
 
-    func update(image: CGImage, preserveViewport: Bool = false) {
-        guard self.image !== image else { return }
+    func update(image: CGImage, quality: KeepsPhotoQuality? = nil, preserveViewport: Bool = false) {
+        guard self.image !== image || self.quality != quality else { return }
         self.image = image
+        if self.quality != quality {
+            self.quality = quality
+            updateBadge()
+        }
         if !preserveViewport { fitsWindow = true }
         resizeImage()
     }
     override func layout() { super.layout(); resizeImage() }
-    override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); resizeImage() }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateBadge()
+        resizeImage()
+    }
+
+    private func updateBadge() {
+        setAccessibilityValue(quality?.rawValue)
+        badge = quality.flatMap {
+            let renderer = ImageRenderer(content: KeepsPhotoBadge($0))
+            renderer.scale = window?.backingScaleFactor ?? 2
+            return renderer.nsImage
+        }
+    }
 
     private func resizeImage() {
         if fitsWindow { zoom = fitZoom; offset = .zero }
@@ -196,6 +220,12 @@ final class PhotoCanvasView: NSView {
         NSImage(cgImage: image, size: CGSize(width: image.width, height: image.height))
             .draw(in: imageRect, from: .zero, operation: .copy, fraction: 1,
                   respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
+        if let badge {
+            let visible = imageRect.intersection(bounds)
+            let rect = CGRect(x: visible.minX, y: visible.maxY - badge.size.height,
+                              width: badge.size.width, height: badge.size.height)
+            badge.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
     }
 
     func setZoom(_ requested: CGFloat, around point: CGPoint) {
@@ -206,7 +236,7 @@ final class PhotoCanvasView: NSView {
         offset = CGPoint(x: relative.x - (relative.x - offset.x) * ratio,
                          y: relative.y - (relative.y - offset.y) * ratio)
         zoom = next
-        if next > fitZoom { needsOriginal?() }
+        if next > fitZoom || next == pixelZoom { needsOriginal?() }
         fitsWindow = abs(zoom - fitZoom) < 0.000001
         constrainOffset()
         needsDisplay = true

@@ -24,33 +24,19 @@ public actor ThumbnailPrefetch {
 
     public static let shared = ThumbnailPrefetch()
 
-    public func runDirectory(configuration: KeepsConfiguration, query: KeepsAssetQuery,
-                             firstPage: KeepsAssetPage) async throws {
-        guard query.directory != nil, firstPage.total < 10_000 else { return }
-        var page = firstPage
-        var requested = query
-        while true {
-            try Task.checkCancellation()
-            guard page.total < 10_000, page.revision == firstPage.revision else { return }
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                var pending = page.items.makeIterator()
-                func enqueue(_ asset: KeepsAsset) {
-                    group.addTask { [directoryPrefetch] in
-                        try Task.checkCancellation()
-                        guard try await directoryPrefetch(asset, configuration) else {
-                            throw CocoaError(.fileWriteOutOfSpace)
-                        }
+    public func runDirectory(configuration: KeepsConfiguration, assets: ArraySlice<KeepsAsset>) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for (index, asset) in assets.enumerated() {
+                if index >= 4 { try await group.next() }
+                try Task.checkCancellation()
+                group.addTask { [directoryPrefetch] in
+                    try Task.checkCancellation()
+                    guard try await directoryPrefetch(asset, configuration) else {
+                        throw CocoaError(.fileWriteOutOfSpace)
                     }
                 }
-                for _ in 0..<4 { if let asset = pending.next() { enqueue(asset) } }
-                while try await group.next() != nil {
-                    try Task.checkCancellation()
-                    if let asset = pending.next() { enqueue(asset) }
-                }
             }
-            guard let cursor = page.nextCursor else { return }
-            requested.cursor = cursor
-            page = try await fetchPage(configuration, requested)
+            try await group.waitForAll()
         }
     }
     private var running: Set<String> = []

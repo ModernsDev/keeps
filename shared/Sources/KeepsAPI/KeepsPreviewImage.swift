@@ -7,22 +7,25 @@ public struct KeepsPreviewImage: View {
     private let loadStandard: Bool
     private let previewScale: CGFloat
     private let placeholderDelay: Duration
+    private let showsQuality: Bool
     @Environment(\.displayScale) private var displayScale
-    @State private var image: CGImage?
-    @State private var imageQuality = 0
+    @State private var frame: KeepsPhotoFrame?
     @State private var imageIdentity: String?
     @State private var imageConfiguration: KeepsConfiguration?
     @State private var error: String?
     @State private var retry = 0
     @State private var revealedPlaceholderKey: String?
 
-    public init(asset: KeepsAsset, configuration: KeepsConfiguration?, contentMode: ContentMode = .fit, loadStandard: Bool = false, previewScale: CGFloat = 1, placeholderDelay: Duration = .zero) {
+    public init(asset: KeepsAsset, configuration: KeepsConfiguration?, contentMode: ContentMode = .fit,
+                loadStandard: Bool = false, previewScale: CGFloat = 1, placeholderDelay: Duration = .zero,
+                showsQuality: Bool = false) {
         self.asset = asset
         self.configuration = configuration
         self.contentMode = contentMode
         self.loadStandard = loadStandard
         self.previewScale = previewScale
         self.placeholderDelay = placeholderDelay
+        self.showsQuality = showsQuality
     }
 
     private var identity: String {
@@ -44,9 +47,14 @@ public struct KeepsPreviewImage: View {
                     Image(decorative: KeepsThumbnailPlaceholder.image, scale: 1)
                         .resizable().frame(width: geometry.size.width, height: geometry.size.height)
                 }
-                if let image, imageIdentity == identity, imageConfiguration == configuration {
-                    Image(decorative: image, scale: displayScale)
+                if let frame, imageIdentity == identity, imageConfiguration == configuration {
+                    Image(decorative: frame.image, scale: displayScale)
                         .resizable().aspectRatio(contentMode: contentMode)
+                        .overlay {
+                            if showsQuality, !asset.isVideo {
+                                PreviewBadge(quality: frame.quality)
+                            }
+                        }
                         .frame(width: geometry.size.width, height: geometry.size.height).clipped()
                 }
                 if asset.isVideo {
@@ -57,8 +65,9 @@ public struct KeepsPreviewImage: View {
                         .accessibilityHidden(true)
                 }
             }
+            .coordinateSpace(name: "keepsPhoto")
             .transaction { $0.animation = nil }
-            .overlay(alignment: .bottom) {
+            .overlay(alignment: showsQuality ? .center : .bottom) {
                 if loadStandard, let error {
                     VStack {
                         Button("重新载入照片") { retry += 1 }
@@ -90,8 +99,7 @@ public struct KeepsPreviewImage: View {
     @MainActor
     private func load(maxPixelSize: Int, standardPixels: Int) async {
         if imageIdentity != identity || imageConfiguration != configuration {
-            image = nil
-            imageQuality = 0
+            frame = nil
         }
         imageIdentity = identity
         imageConfiguration = configuration
@@ -99,7 +107,7 @@ public struct KeepsPreviewImage: View {
         guard let configuration else { return }
         if loadStandard, let standard = asset.standard {
             async let highResolution: Void = display(standard, role: .standard, configuration: configuration,
-                                                     pixels: standardPixels, quality: 3)
+                                                     pixels: standardPixels)
             await loadThumbnails(configuration: configuration, maxPixelSize: maxPixelSize)
             await highResolution
         } else {
@@ -109,34 +117,55 @@ public struct KeepsPreviewImage: View {
 
     @MainActor
     private func loadThumbnails(configuration: KeepsConfiguration, maxPixelSize: Int) async {
-        if image == nil, let browse = asset.browseThumbnail {
-            await display(browse, role: .browse, configuration: configuration, pixels: 64, quality: 1)
+        if frame == nil, let browse = asset.browseThumbnail {
+            await display(browse, role: .browse, configuration: configuration, pixels: 64)
         }
-        guard !Task.isCancelled, imageQuality < 3 else { return }
+        guard !Task.isCancelled, !showingStandard else { return }
         if let preview = asset.gridPreview {
             await display(preview, role: asset.thumbnail == nil ? .preview : .thumbnail,
-                          configuration: configuration, pixels: maxPixelSize, quality: 2)
+                          configuration: configuration, pixels: maxPixelSize)
         }
     }
 
+    private var showingStandard: Bool {
+        guard let frame else { return false }
+        return frame.quality != .preview
+    }
+
     @MainActor
-    private func display(_ descriptor: KeepsPreview, role: KeepsMediaRole, configuration: KeepsConfiguration, pixels: Int, quality: Int) async {
+    private func display(_ descriptor: KeepsPreview, role: KeepsMediaRole, configuration: KeepsConfiguration, pixels: Int) async {
         do {
-            let loaded = try await PreviewCache.cache(for: role).image(
+            let loaded = try await PreviewCache.cache(for: role).frame(
                 assetID: asset.id, preview: descriptor, configuration: configuration, maxPixelSize: pixels
             )
             try Task.checkCancellation()
-            guard quality >= imageQuality else { return }
-            if quality == imageQuality, let image,
-               max(loaded.width, loaded.height) < max(image.width, image.height) { return }
-            image = loaded
-            imageQuality = quality
-            if !loadStandard || quality == 3 { error = nil }
+            guard loaded.canReplace(frame) else { return }
+            frame = loaded
+            if !loadStandard || role == .standard { error = nil }
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
-            if quality == 3 || (!loadStandard && quality >= imageQuality) {
+            if role == .standard || (!loadStandard && !showingStandard) {
                 self.error = String(reflecting: error)
             }
         }
+    }
+}
+
+private struct PreviewBadge: View {
+    let quality: KeepsPhotoQuality
+    @Environment(KeepsPhotoViewport.self) private var viewport: KeepsPhotoViewport?
+
+    var body: some View {
+        GeometryReader { geometry in
+            let frame = geometry.frame(in: .named("keepsPhoto"))
+            let visible = frame.intersection(viewport?.visibleRect ?? .infinite)
+            if !visible.isEmpty {
+                KeepsPhotoBadge(quality)
+                    .scaleEffect(1 / (viewport?.scale ?? 1), anchor: .bottomLeading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .offset(x: visible.minX - frame.minX, y: visible.maxY - frame.maxY)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }

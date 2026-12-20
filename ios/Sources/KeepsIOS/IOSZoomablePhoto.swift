@@ -5,6 +5,7 @@ import KeepsAPI
 struct IOSZoomablePhoto: UIViewControllerRepresentable {
     let asset: KeepsAsset
     let configuration: KeepsConfiguration?
+    let bottomInset: CGFloat
     var toggleControls: () -> Void
     var close: () -> Void
 
@@ -13,6 +14,7 @@ struct IOSZoomablePhoto: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: PhotoZoomController, context: Context) {
+        controller.bottomInset = bottomInset
         controller.update(asset: asset, configuration: configuration)
         controller.toggleControls = toggleControls
         controller.close = close
@@ -26,6 +28,10 @@ final class PhotoZoomController: UIViewController, UIScrollViewDelegate, UIGestu
     private var configuration: KeepsConfiguration?
     private var viewport = CGSize.zero
     private var previewScale: CGFloat = 1
+    private let photoViewport = KeepsPhotoViewport()
+    var bottomInset: CGFloat = 0 {
+        didSet { if oldValue != bottomInset { viewIfLoaded?.setNeedsLayout() } }
+    }
     var toggleControls: () -> Void
     var close: () -> Void
 
@@ -34,7 +40,8 @@ final class PhotoZoomController: UIViewController, UIScrollViewDelegate, UIGestu
         self.configuration = configuration
         self.toggleControls = toggleControls
         self.close = close
-        host = UIHostingController(rootView: IOSPreviewImage(asset: asset, configuration: configuration, loadStandard: true))
+        host = UIHostingController(rootView: IOSPreviewImage(asset: asset, configuration: configuration,
+                                                         loadStandard: true, photoViewport: photoViewport))
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -70,11 +77,13 @@ final class PhotoZoomController: UIViewController, UIScrollViewDelegate, UIGestu
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         scroll.frame = view.bounds
-        guard viewport != view.bounds.size else { return }
-        viewport = view.bounds.size
-        scroll.setZoomScale(1, animated: false)
-        host.view.frame = view.bounds
-        scroll.contentSize = viewport
+        if viewport != view.bounds.size {
+            viewport = view.bounds.size
+            scroll.setZoomScale(1, animated: false)
+            host.view.frame = view.bounds
+            scroll.contentSize = viewport
+        }
+        updatePhotoViewport()
     }
 
     func update(asset: KeepsAsset, configuration: KeepsConfiguration?) {
@@ -86,7 +95,19 @@ final class PhotoZoomController: UIViewController, UIScrollViewDelegate, UIGestu
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { host.view }
 
+    private func updatePhotoViewport() {
+        var area = view.safeAreaLayoutGuide.layoutFrame
+        area.size.height = max(0, area.height - bottomInset)
+        photoViewport.visibleRect = host.view.convert(area, from: view)
+        photoViewport.scale = scroll.zoomScale
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        updatePhotoViewport()
+    }
+
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        updatePhotoViewport()
         let scale = min(scrollView.maximumZoomScale, ceil(scrollView.zoomScale))
         guard scale > previewScale else { return }
         previewScale = scale
@@ -95,7 +116,7 @@ final class PhotoZoomController: UIViewController, UIScrollViewDelegate, UIGestu
 
     private func refreshPreview() {
         host.rootView = IOSPreviewImage(asset: asset, configuration: configuration,
-                                       loadStandard: true, previewScale: previewScale)
+                                       loadStandard: true, previewScale: previewScale, photoViewport: photoViewport)
     }
 
     @objc private func toggle() { toggleControls() }

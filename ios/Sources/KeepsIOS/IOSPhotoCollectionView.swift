@@ -364,14 +364,14 @@ final class PhotoCollectionController: UIViewController, UICollectionViewDelegat
         }
     }
     private func updateDates() {
-        updateStandardBuffer()
-        let visible = collection.indexPathsForVisibleItems.filter { $0.item < entries.count }.sorted()
-        changeVisibleIDs(Set(visible.map { entry(at: $0.item).id }))
+        let visible = layout.indices(in: collection.bounds)
+        updateStandardBuffer(visible: visible)
+        changeVisibleIDs(Set(visible.map { entry(at: $0).id }))
         guard let first = visible.first, let last = visible.last else { return }
-        let start = layout.title(at: first.item) ?? String(entry(at: first.item).date.prefix(10))
-        let end = layout.title(at: last.item) ?? String(entry(at: last.item).date.prefix(10))
+        let start = layout.title(at: first) ?? String(entry(at: first).date.prefix(10))
+        let end = layout.title(at: last) ?? String(entry(at: last).date.prefix(10))
         let next = start == end ? start : "\(start) – \(end)"
-        dateBubble.text = showingTrash ? start : String(entry(at: first.item).date.prefix(7))
+        dateBubble.text = showingTrash ? start : String(entry(at: first).date.prefix(7))
         rail.accessibilityValue = next
         updateRail()
         guard dates != next else { return }
@@ -381,16 +381,14 @@ final class PhotoCollectionController: UIViewController, UICollectionViewDelegat
             changeDates(next)
         }
     }
-    private func updateStandardBuffer() {
-        let visible = collection.indexPathsForVisibleItems.map(\.item).sorted()
+    private func updateStandardBuffer(visible: [Int]) {
         guard density == .single, !fastScrolling, !scrubbing, let configuration,
               let first = visible.first, let last = visible.last else {
             standardBufferTask?.cancel()
             standardBufferKeys = []
             return
         }
-        let buffer = [last + 1, first - 1, last + 2, first - 2]
-            .filter { entries.indices.contains($0) }.map { entry(at: $0) }
+        let buffer = KeepsPhotoPrefetch.neighbors(of: first...last, in: entries.indices).map { entry(at: $0) }
         let keys = buffer.map { "\($0.id):\($0.standard?.version ?? "")" }
         guard keys != standardBufferKeys else { return }
         standardBufferTask?.cancel()
@@ -570,6 +568,7 @@ private final class PhotoCollectionCell: UICollectionViewCell {
     private let photo = UIImageView()
     private let badge = UIImageView()
     private let videoBadge = UIImageView(image: UIImage(systemName: "play.circle.fill"))
+    private var qualityBadge: UIView?
     private var task: Task<Void, Never>?
     private var standardTask: Task<Void, Never>?
     private var key: String?
@@ -606,11 +605,35 @@ private final class PhotoCollectionCell: UICollectionViewCell {
         super.prepareForReuse()
         cancelRequest()
         entry = nil
+        resetPhoto()
+    }
+
+    private func resetPhoto() {
         photo.image = Self.placeholder
+        qualityBadge?.removeFromSuperview()
+        qualityBadge = nil
+        accessibilityValue = nil
         hasSharpImage = false
         hasBrowseImage = false
         hasStandardImage = false
     }
+
+    private func display(_ frame: KeepsPhotoFrame) {
+        photo.image = UIImage(cgImage: frame.image)
+        accessibilityValue = nil
+        guard loadStandard, entry?.isVideo == false else { return }
+        qualityBadge?.removeFromSuperview()
+        let overlay = UIHostingConfiguration {
+            KeepsPhotoBadge(frame.quality).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+        }.margins(.all, 0).makeContentView()
+        overlay.isUserInteractionEnabled = false
+        overlay.frame = contentView.bounds
+        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        contentView.addSubview(overlay)
+        qualityBadge = overlay
+        accessibilityValue = frame.quality.rawValue
+    }
+
     func cancelRequest() {
         task?.cancel(); task = nil
         standardTask?.cancel(); standardTask = nil
@@ -620,10 +643,7 @@ private final class PhotoCollectionCell: UICollectionViewCell {
                    selecting: Bool, selected: Bool, scale: CGFloat, browsing: Bool, loadStandard: Bool) {
         if self.entry?.id != entry.id || self.entry?.gridPreview?.version != entry.gridPreview?.version || self.entry?.standard?.version != entry.standard?.version || self.configuration != configuration || self.loadStandard != loadStandard {
             cancelRequest()
-            photo.image = Self.placeholder
-            hasSharpImage = false
-            hasBrowseImage = false
-            hasStandardImage = false
+            resetPhoto()
         } else if self.entry?.browseThumbnail?.version != entry.browseThumbnail?.version {
             hasBrowseImage = false
         }
@@ -654,9 +674,9 @@ private final class PhotoCollectionCell: UICollectionViewCell {
     @objc private func retryImage() -> Bool { cancelRequest(); hasSharpImage = false; loadImage(); return true }
     private func loadImage() {
         guard let entry, let configuration, bounds.width > 0 else { return }
-        guard entry.gridPreview != nil || entry.browseThumbnail != nil else {
+        guard entry.gridPreview != nil || entry.browseThumbnail != nil || (loadStandard && entry.standard != nil) else {
             cancelRequest()
-            photo.image = Self.placeholder
+            resetPhoto()
             accessibilityValue = "缩略图尚未生成"
             return
         }
@@ -671,14 +691,13 @@ private final class PhotoCollectionCell: UICollectionViewCell {
         if loadStandard, !lowOnly, let standard = entry.standard {
             standardTask = Task { @MainActor [weak self] in
                 do {
-                    let image = try await PreviewCache.standards.image(assetID: entry.id, preview: standard,
+                    let frame = try await PreviewCache.standards.frame(assetID: entry.id, preview: standard,
                         configuration: configuration, maxPixelSize: pixels)
                     try Task.checkCancellation()
                     guard let self, key == next else { return }
-                    photo.image = UIImage(cgImage: image)
+                    display(frame)
                     hasStandardImage = true
                     hasSharpImage = true
-                    accessibilityValue = nil
                 } catch {
                     guard !Task.isCancelled, let self, key == next else { return }
                     report(error)
@@ -688,13 +707,12 @@ private final class PhotoCollectionCell: UICollectionViewCell {
         task = Task { @MainActor [weak self] in
             if self?.hasBrowseImage == false, self?.hasSharpImage == false, let preview = entry.browseThumbnail {
                 do {
-                    let small = try await PreviewCache.browsing.image(assetID: entry.id, preview: preview,
+                    let small = try await PreviewCache.browsing.frame(assetID: entry.id, preview: preview,
                         configuration: configuration, maxPixelSize: 64, allowDownload: !lowOnly)
                     try Task.checkCancellation()
                     guard let self, key == next, !hasStandardImage else { return }
-                    photo.image = UIImage(cgImage: small)
+                    display(small)
                     hasBrowseImage = true
-                    accessibilityValue = nil
                 } catch {
                     guard !Task.isCancelled else { return }
                     if (error as? URLError)?.code != .fileDoesNotExist { self?.report(error) }
@@ -703,13 +721,12 @@ private final class PhotoCollectionCell: UICollectionViewCell {
             guard !Task.isCancelled, !lowOnly, let preview = entry.gridPreview else { return }
             do {
                 let role: KeepsMediaRole = entry.thumbnail == nil ? .preview : .thumbnail
-                let image = try await PreviewCache.cache(for: role).image(assetID: entry.id, preview: preview,
+                let frame = try await PreviewCache.cache(for: role).frame(assetID: entry.id, preview: preview,
                     configuration: configuration, maxPixelSize: pixels)
                 try Task.checkCancellation()
                 guard let self, key == next, !hasStandardImage else { return }
-                photo.image = UIImage(cgImage: image)
+                display(frame)
                 hasSharpImage = true
-                accessibilityValue = nil
             } catch {
                 guard !Task.isCancelled, let self, key == next else { return }
                 report(error)

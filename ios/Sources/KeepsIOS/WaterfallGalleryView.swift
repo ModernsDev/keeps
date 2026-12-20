@@ -37,9 +37,11 @@ struct IOSPreviewImage: View {
     var contentMode: ContentMode = .fit
     var loadStandard = false
     var previewScale: CGFloat = 1
+    var photoViewport: KeepsPhotoViewport?
     var body: some View {
         KeepsPreviewImage(asset: asset, configuration: configuration, contentMode: contentMode,
-                          loadStandard: loadStandard, previewScale: previewScale)
+                          loadStandard: loadStandard, previewScale: previewScale, showsQuality: photoViewport != nil)
+            .environment(photoViewport)
     }
 }
 
@@ -49,6 +51,7 @@ struct IOSPhotoViewer: View {
     @State private var selection: UUID
     @State private var photos: [KeepsAsset] = []
     @State private var controlsVisible = true
+    private let filmstripHeight: CGFloat = 64
     @State private var restoringSelection = false
     @State private var information: KeepsAsset?
     @State private var savingToPhotos = false
@@ -65,10 +68,7 @@ struct IOSPhotoViewer: View {
 
     private var previewBuffer: [KeepsAsset] {
         guard let index = photos.firstIndex(where: { $0.id == selection }) else { return [initialAsset] }
-        return [0, 1, -1, 2, -2].compactMap { offset in
-            let candidate = index + offset
-            return photos.indices.contains(candidate) ? photos[candidate] : nil
-        }
+        return KeepsPhotoPrefetch.window(around: index, in: photos.indices).map { photos[$0] }
     }
 
     private var previewBufferIdentity: String {
@@ -85,6 +85,7 @@ struct IOSPhotoViewer: View {
             TabView(selection: $selection) {
                 ForEach(photos) { asset in
                     IOSZoomablePhoto(asset: asset, configuration: library.configuration,
+                                     bottomInset: controlsVisible ? filmstripHeight : 0,
                                      toggleControls: { withAnimation { controlsVisible.toggle() } },
                                      close: { dismiss() })
                         .tag(asset.id)
@@ -128,10 +129,10 @@ struct IOSPhotoViewer: View {
                                         .accessibilityAddTraits(selection == asset.id ? .isSelected : [])
                                 }
                             }.padding(8)
-                        }.frame(height: 64).scrollIndicators(.hidden).background(.ultraThinMaterial)
+                        }.frame(height: filmstripHeight).scrollIndicators(.hidden).background(.ultraThinMaterial)
                             .onAppear { proxy.scrollTo(selection, anchor: .center) }
                             .onChange(of: selection) { _, id in withAnimation { proxy.scrollTo(id, anchor: .center) } }
-                    }.frame(height: 64)
+                    }.frame(height: filmstripHeight)
                 }
             }
         }
@@ -151,9 +152,11 @@ struct IOSPhotoViewer: View {
                 }
             }
         }
-        .task(id: selection) {
-            let olderEdge = library.showingTrash ? photos.suffix(3) : photos.prefix(3)
-            let newerEdge = library.showingTrash ? photos.prefix(3) : photos.suffix(3)
+        .task(id: [selection, photos.first?.id, photos.last?.id]) {
+            let start = photos.prefix(KeepsPhotoPrefetch.before + 1)
+            let end = photos.suffix(KeepsPhotoPrefetch.after + 1)
+            let olderEdge = library.showingTrash ? end : start
+            let newerEdge = library.showingTrash ? start : end
             if olderEdge.contains(where: { $0.id == selection }), library.canLoadMore {
                 await library.loadMore()
             } else if newerEdge.contains(where: { $0.id == selection }), library.canLoadNewer {

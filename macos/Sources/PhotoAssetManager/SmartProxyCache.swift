@@ -16,6 +16,7 @@ actor SmartProxyCache {
     }
     private var pending: [String: Pending] = [:]
     private var reading: [String: Int] = [:]
+    private let previews = NSCache<NSString, CGImage>()
     private var lastTrim = Date.distantPast
 
     init(root: URL = URL.cachesDirectory.appendingPathComponent("Keeps/SmartProxies"),
@@ -23,6 +24,7 @@ actor SmartProxyCache {
         self.root = root
         self.session = session
         self.byteLimit = byteLimit
+        previews.countLimit = 1 + KeepsPhotoPrefetch.before + KeepsPhotoPrefetch.after
     }
 
     nonisolated static func key(_ values: [String]) -> String {
@@ -30,16 +32,10 @@ actor SmartProxyCache {
             .map { String(format: "%02x", $0) }.joined()
     }
 
-    nonisolated static func window(assets: [KeepsAsset], selected: UUID, radius: Int = 3) -> [KeepsAsset] {
+    nonisolated static func window(assets: [KeepsAsset], selected: UUID) -> [KeepsAsset] {
         guard let index = assets.firstIndex(where: { $0.id == selected }) else { return [] }
-        var indices = [index]
-        if radius > 0 {
-            for distance in 1...radius {
-                if index + distance < assets.count { indices.append(index + distance) }
-                if index >= distance { indices.append(index - distance) }
-            }
-        }
-        return indices.map { assets[$0] }.filter { !$0.isVideo && !$0.trashed }
+        return KeepsPhotoPrefetch.window(around: index, in: assets.indices)
+            .map { assets[$0] }.filter { !$0.isVideo && !$0.trashed }
     }
 
     private func directory(_ configuration: KeepsConfiguration) throws -> URL {
@@ -108,13 +104,20 @@ actor SmartProxyCache {
         }
     }
 
-    func display(asset: KeepsAsset, configuration: KeepsConfiguration, exposureEV: Double = 0) async throws -> CGImage {
+    func display(asset: KeepsAsset, configuration: KeepsConfiguration) async throws -> CGImage {
+        let key = Self.key([configuration.baseURL.absoluteString, configuration.libraryID, configuration.cacheIdentity,
+                            asset.id.uuidString, asset.contentFingerprint, asset.standard?.version ?? "",
+                            asset.negativeContentHash ?? ""]) as NSString
+        if let image = previews.object(forKey: key) { return image }
         let source = try await standard(asset: asset, configuration: configuration)
         let identity = asset.standard.map {
             PreviewCache.key(assetID: asset.id, preview: $0, configuration: configuration, role: .standard)
         } ?? asset.id.uuidString + "|" + source.lastPathComponent
         let proxy = try await proxy(source: source, identity: identity, configuration: configuration)
-        return try render(proxy: proxy, exposureEV: exposureEV)
+        if let image = previews.object(forKey: key) { return image }
+        let image = try render(proxy: proxy, exposureEV: 0)
+        previews.setObject(image, forKey: key)
+        return image
     }
 
     func render(proxy: URL, exposureEV: Double) throws -> CGImage {

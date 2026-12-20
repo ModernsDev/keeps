@@ -77,15 +77,17 @@ struct SmartProxyTests {
     }
 
     @Test func bufferUsesCurrentThenNearestNeighborsWithoutWrapping() throws {
-        let assets = try (0..<8).map { index in
+        let assets = try (0..<11).map { index in
             try JSONDecoder().decode(KeepsAsset.self, from: Data("""
             {"id":"\(UUID())","cameraMake":"","cameraModel":"","lensModel":"","originalFilename":"\(index).jpg","contentFingerprint":"hash","metadataFingerprint":"meta","rating":0,"flagState":"unflagged","tags":[],"createdAt":"2024-01-01","updatedAt":"2024-01-01","trashed":false}
             """.utf8))
         }
-        #expect(SmartProxyCache.window(assets: assets, selected: assets[3].id).map(\.id) ==
-            [3, 4, 2, 5, 1, 6, 0].map { assets[$0].id })
+        #expect(SmartProxyCache.window(assets: assets, selected: assets[4].id).map(\.id) ==
+            [4, 5, 3, 6, 2, 7, 1, 8, 9].map { assets[$0].id })
         #expect(SmartProxyCache.window(assets: assets, selected: assets[0].id).map(\.id) ==
-            [0, 1, 2, 3].map { assets[$0].id })
+            [0, 1, 2, 3, 4, 5].map { assets[$0].id })
+        #expect(SmartProxyCache.window(assets: assets, selected: assets[10].id).map(\.id) ==
+            [10, 9, 8, 7].map { assets[$0].id })
         #expect(SmartProxyCache.window(assets: assets, selected: UUID()).isEmpty)
     }
 }

@@ -3,6 +3,12 @@ import Testing
 @testable import KeepsAPI
 
 struct PhotoGridTests {
+    @Test func singleColumnPrefetchSkipsVisiblePhotosAndStopsAtTheEdges() {
+        #expect(KeepsPhotoPrefetch.neighbors(of: 4...6, in: 0..<13) == [7, 3, 8, 2, 9, 1, 10, 11])
+        #expect(KeepsPhotoPrefetch.neighbors(of: 1...3, in: 0..<6) == [4, 0, 5])
+        #expect(KeepsPhotoPrefetch.neighbors(of: 0...1, in: 0..<2).isEmpty)
+    }
+
     @Test func squareRowsHaveFixedColumnsRegardlessOfAspectRatio() {
         for density in KeepsGalleryDensity.allCases {
             let ratios: [CGFloat] = Array(repeating: [1.5, 2.0 / 3, 1], count: 9).flatMap { $0 }
