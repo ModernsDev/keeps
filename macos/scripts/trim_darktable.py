@@ -7,6 +7,8 @@ from pathlib import Path
 KEEP_SHARE = {
     "darktable/darktablerc", "darktable/kernels", "darktable/noiseprofiles.json",
     "darktable/rawspeed", "darktable/wb_presets.json", "doc", "lensfun",
+    # darktable-cli tries to create a missing locale directory even for --version in a read-only app.
+    "locale/en",
 }
 
 
